@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 课：用回调向默认输出写入音调</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="course">cpal 学习 · 第 3 课 · <a href="../index.html">课程首页</a> · <a href="0002-default-output-config.html">第 2 课</a> · <a href="../reference/host-device-stream.html">Host / Device / Stream</a></header>
+<h1>用回调向默认输出写入音调（beep）</h1>
+<p class="lede">上一课读了默认输出配置。本课在你自己的程序里调用 <code>build_output_stream</code>，在数据回调里写入 440&nbsp;Hz 低音量正弦波，再显式 <code>start()</code> 与 <code>stop(timeout)</code>。会出声。不建输入流，不打开麦克风。</p>
+
+<div class="note">
+<p><strong>扬声器会出声。</strong>先把系统音量调低，再运行。示例是大约 1 秒的 440&nbsp;Hz 正弦波，幅度 0.15，不是官方 <code>examples/beep.rs</code> 那种满幅度。程序睡 1 秒后会调用 <code>stop(Some(200ms))</code> 排空并退出。若要立刻停，在终端按 <code>Ctrl+C</code>：进程结束，流被 <code>drop</code>，按文档是立即停止、不排空。不要运行官方例子，也不要调用 <code>build_input_stream</code>。</p>
+</div>
+
+<h2>建流、回调和生命周期</h2>
+<p>钉死提交仍是 <a href="https://github.com/RustAudio/cpal/commit/99ec27f29a5c8498d21902970a66dd5233bb1653"><code>99ec27f29a5c8498d21902970a66dd5233bb1653</code></a>。树内版本 0.19.0，尚未发布；crates.io 稳定版仍是 0.18.2。本课用到的生命周期 API 两边差别很大，见文末。对照的官方例子是 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/examples/beep.rs"><code>examples/beep.rs</code></a>，本课不运行它。</p>
+<ul>
+<li><code>DeviceTrait::build_output_stream</code> 的签名是 <code>config: StreamConfig</code>（按值，不是 <code>&amp;StreamConfig</code>）、<code>data_callback</code>、<code>error_callback</code>、<code>timeout: Option&lt;Duration&gt;</code>。最后一个 <code>timeout</code> 只约束后端<strong>初始化</code>流时要等多久，和后面 <code>stop(timeout)</code> 不是同一个参数。<code>None</code> 表示一直等。数据回调的类型是 <code>FnMut(&amp;mut [T], &amp;CallbackInfo)</code>，错误回调是 <code>FnMut(Error)</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L418-L459"><code>src/traits.rs</code></a>。</li>
+<li>用上一课的 <code>default_output_config()</code> 得到 <code>SupportedStreamConfig</code>，再 <code>.into()</code> 成 <code>StreamConfig</code>。采样格式不在 <code>StreamConfig</code> 里，要按 <code>sample_format()</code> 分成具体的 <code>T</code>（如 <code>f32</code>、<code>i16</code>、<code>I24</code>）再建流。官方例子就是这样分发的（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/examples/beep.rs#L105-L121"><code>beep.rs</code></a>）。</li>
+<li>建出来的流是停着的，必须再调用 <code>stream.start()</code>，数据回调才会开始跑。<code>play()</code> 从 0.19.0 起只是已弃用的别名，默认实现转发给 <code>start()</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L673-L697"><code>StreamTrait::start</code> / <code>play</code></a>。</li>
+<li><code>pause()</code> 尽快停掉数据回调，不等待已缓冲的输出播完。<code>stop(timeout)</code> 会排空：在输出流上阻塞调用线程，直到已写入设备的缓冲播完或超时，再停下。<code>None</code> 一直等到排空；<code>Some(Duration::ZERO)</code> 立即停、不排空。三者停完后都可以再 <code>start()</code>。丢掉流（<code>drop(stream)</code>，也包括进程退出或终端 <code>Ctrl+C</code>）是立即停止、不排空。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L699-L755"><code>pause</code> / <code>stop</code></a>；crate 文档也写了同一套规则（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L133-L157"><code>src/lib.rs</code></a>）。</li>
+<li>Windows 默认的 WASAPI 实现里，<code>stop</code> 用剩余填充时间与 <code>timeout</code> 中较短的那个 <code>sleep</code> 来近似排空，然后发 <code>StopStream</code>：对正在播放的客户端调用 <code>IAudioClient::Stop()</code>，再 <code>Reset()</code> 丢掉缓冲，以免下次 <code>start</code> 听到旧数据。<code>pause</code> 也是 <code>Stop()</code>，但不 <code>Reset()</code>。<code>Drop</code> 发的是 <code>Terminate</code> 并等待工作线程退出。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/stream.rs#L496-L550"><code>Drop</code> / <code>start</code> / <code>pause</code> / <code>stop</code></a>，<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/stream.rs#L612-L630"><code>process_commands</code></a>。</li>
+<li>钉死提交里，缓冲欠载/过载通过数据回调上的 <code>CallbackInfo::xrun()</code> 观察，不再走 <code>error_callback</code>，也没有 <code>ErrorKind::Xrun</code>。类型在 <code>cpal::CallbackInfo</code>（模块路径 <code>src/timestamp.rs</code>），字段是 <code>timestamp</code> 和 <code>xrun</code>，都是 <code>pub(crate)</code>，用方法读。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/timestamp.rs#L54-L69"><code>CallbackInfo</code></a>，<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/timestamp.rs#L251-L254"><code>xrun()</code></a>。各主机对「这次回调是否刚好对应那次毛刺」的保证不同，见该类型文档里的表。重要的是：WASAPI <strong>输出（render）没有 xrun 信号</strong>，实现里写死 <code>xrun: false</code>（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/stream.rs#L1011-L1018"><code>process_output</code></a>）。采集端才会看 <code>AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY</code>。所以在 Windows 默认输出上，<code>info.xrun()</code> 几乎不会为真；官方 beep 仍检查它，本课示例也留着，方便对照其他主机。</li>
+<li>回调里的缓冲区是交错的：<code>data.chunks_mut(channels)</code> 得到一帧，<code>T::from_sample(f32)</code> 把幅度从 <code>f32</code> 转到流的采样类型，再写到该帧的每个声道。<code>FromSample</code> 和 <code>Sample</code> 是从 <code>dasp_sample</code> 再导出的（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/sample_format.rs#L30"><code>src/sample_format.rs</code></a>）。crate 文档要求数据回调按实时代码对待：不要在里面分配、加锁、阻塞、做 I/O，也不要再调用 CPAL（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L102-L106"><code>src/lib.rs</code></a>）。官方 beep 在 <code>xrun()</code> 为真时用 <code>eprintln!</code>，本课同样只是为了观察；在 WASAPI 输出上这条打印通常不会出现。</li>
+</ul>
+
+<h2>在自己的程序里播放约 1 秒</h2>
+<div class="note">
+<p>在你自己的程序目录里做。不要改上一课检出的 cpal 仓库。下面的程序<strong>会出声</strong>。先调低音量，再 <code>cargo run</code>。要立刻停就按 <code>Ctrl+C</code>。</p>
+</div>
+<p class="source">PowerShell。一行一条命令。先确认 <code>rustc --version</code> 至少是 1.85。</p>
+<pre><code>cargo new output-stream-beep
+Set-Location output-stream-beep</code></pre>
+<p>在 <code>Cargo.toml</code> 的 <code>[dependencies]</code> 下加上钉死提交（若用 crates.io 0.18.2，必须改生命周期 API，见文末，不要直接粘这段代码）：</p>
+<pre><code>cpal = { git = "https://github.com/RustAudio/cpal", rev = "99ec27f29a5c8498d21902970a66dd5233bb1653" }</code></pre>
+<p>把 <code>src/main.rs</code> 换成：</p>
+<pre><code>use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{CallbackInfo, FromSample, I24, Sample, SampleFormat, SizedSample, StreamConfig};
+
+fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        eprintln!("no default output device");
+        return Ok(());
+    };
+
+    let supported = device.default_output_config()?;
+    println!("id: {}", device.id()?);
+    println!("sample_format: {}", supported.sample_format());
+
+    match supported.sample_format() {
+        SampleFormat::I8 =&gt; run::&lt;i8&gt;(&amp;device, supported.into())?,
+        SampleFormat::I16 =&gt; run::&lt;i16&gt;(&amp;device, supported.into())?,
+        SampleFormat::I24 =&gt; run::&lt;I24&gt;(&amp;device, supported.into())?,
+        SampleFormat::I32 =&gt; run::&lt;i32&gt;(&amp;device, supported.into())?,
+        SampleFormat::I64 =&gt; run::&lt;i64&gt;(&amp;device, supported.into())?,
+        SampleFormat::U8 =&gt; run::&lt;u8&gt;(&amp;device, supported.into())?,
+        SampleFormat::U16 =&gt; run::&lt;u16&gt;(&amp;device, supported.into())?,
+        SampleFormat::U32 =&gt; run::&lt;u32&gt;(&amp;device, supported.into())?,
+        SampleFormat::U64 =&gt; run::&lt;u64&gt;(&amp;device, supported.into())?,
+        SampleFormat::F32 =&gt; run::&lt;f32&gt;(&amp;device, supported.into())?,
+        SampleFormat::F64 =&gt; run::&lt;f64&gt;(&amp;device, supported.into())?,
+        sample_format =&gt; eprintln!("unsupported sample format: {sample_format}"),
+    }
+
+    Ok(())
+}
+
+fn run&lt;T&gt;(device: &amp;cpal::Device, config: StreamConfig) -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt;
+where
+    T: SizedSample + FromSample&lt;f32&gt;,
+{
+    let sample_rate = config.sample_rate as f32;
+    let channels = config.channels as usize;
+
+    let mut sample_clock = 0f32;
+    let mut next_value = move || {
+        sample_clock = (sample_clock + 1.0) % sample_rate;
+        (sample_clock * 440.0 * 2.0 * std::f32::consts::PI / sample_rate).sin() * 0.15
+    };
+
+    let err_fn = |err: cpal::Error| eprintln!("Stream error: {err}");
+
+    let stream = device.build_output_stream(
+        config,
+        move |data: &amp;mut [T], info: &amp;CallbackInfo| {
+            if info.xrun() {
+                eprintln!("output underrun");
+            }
+            write_data(data, channels, &amp;mut next_value);
+        },
+        err_fn,
+        None,
+    )?;
+
+    stream.start()?;
+    std::thread::sleep(Duration::from_millis(1000));
+    stream.stop(Some(Duration::from_millis(200)))?;
+    Ok(())
+}
+
+fn write_data&lt;T&gt;(output: &amp;mut [T], channels: usize, next_sample: &amp;mut dyn FnMut() -&gt; f32)
+where
+    T: Sample + FromSample&lt;f32&gt;,
+{
+    for frame in output.chunks_mut(channels) {
+        let value: T = T::from_sample(next_sample());
+        for sample in frame.iter_mut() {
+            *sample = value;
+        }
+    }
+}</code></pre>
+<pre><code>cargo run</code></pre>
+<p>需要把 <code>HostTrait</code>、<code>DeviceTrait</code> 和 <code>StreamTrait</code> 都放进作用域，<code>start</code> / <code>stop</code> 才找得到。建流本身还不出声；漏掉 <code>start()</code>，扬声器会一直静音。正常结束靠 <code>stop</code>；<code>Ctrl+C</code> 走的是 <code>drop</code> 这条立即停止的路。</p>
+
+<h2>和 crates.io 0.18.2 的差别</h2>
+<p>若依赖的是已发布的 0.18.2，不要原样使用上面的代码，至少改这几处：</p>
+<ul>
+<li>生命周期主方法是 <code>play()</code>，没有 <code>start()</code>，也没有 <code>stop(timeout)</code>。<code>pause()</code> 仍在。官方 0.18.2 的 beep 是 <code>play()</code>、睡 1 秒，然后函数返回时 <code>drop</code> 掉流，没有排空停止。<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/traits.rs#L436-L469"><code>StreamTrait</code></a>，<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/examples/beep.rs#L144-L154"><code>examples/beep.rs</code></a>。WASAPI 的 <code>play</code> / <code>pause</code> / <code>Drop</code> 在 <a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/host/wasapi/stream.rs#L479-L504"><code>stream.rs</code></a>。</li>
+<li>数据回调的 info 类型是 <code>&amp;OutputCallbackInfo</code>，不是 <code>&amp;CallbackInfo</code>。它只有 <code>timestamp()</code>，没有 <code>xrun()</code>。时间戳字段叫 <code>playback</code>，不是后来的 <code>device</code>。<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/timestamp.rs#L71-L75"><code>OutputCallbackInfo</code></a>，<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/timestamp.rs#L258-L266"><code>timestamp()</code></a>。</li>
+<li>欠载/过载走 <code>error_callback</code>，种类是 <code>ErrorKind::Xrun</code>（<code>cpal::Error</code>，用 <code>err.kind()</code> 读）。0.18.2 里<strong>没有</strong>名为 <code>StreamError</code> 的类型。WASAPI 同样只在采集路径上发出这个错误，输出路径没有对应信号。<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/error.rs#L77-L78"><code>ErrorKind::Xrun</code></a>，<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/examples/beep.rs#L137-L142"><code>beep.rs</code> 的 <code>err_fn</code></a>，<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/host/wasapi/stream.rs#L822-L825"><code>process_input</code></a>。</li>
+<li><code>build_output_stream</code> 本身在 0.18.2 也是按值接收 <code>StreamConfig</code>，最后一个参数同样是初始化超时。升级说明见钉死树的 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/UPGRADING.md#L26-L42"><code>UPGRADING.md</code></a>。</li>
+</ul>
+
+<h2>小题</h2>
+<div class="quiz" data-ok="对。stop(timeout) 会阻塞最多 timeout，让已写入设备的输出播完再停。" data-bad="不对。pause 尽快停回调；drop 立即停且不排空；只在回调里写零并不会做排空停止。">
+<p class="q">想让已经写入设备的缓冲播完再停，应该怎样？</p>
+<button type="button" data-ok="1">调用排空停止好让已有缓冲播完再停</button>
+<button type="button">调用立即暂停好让数据回调马上停住</button>
+<button type="button">丢弃流对象本身会立刻停止且不排空</button>
+<button type="button">只在数据回调里写零就能排空再退出</button>
+<p class="fb"></p>
+</div>
+
+<nav class="next"><a href="0002-default-output-config.html">第 2 课：默认输出配置</a><a href="../reference/host-device-stream.html">Host / Device / Stream</a></nav>
+<footer>2026-12-01（Asia/Tokyo）· 依据 cpal 99ec27f 的 examples/beep.rs、src/traits.rs、src/timestamp.rs、src/host/wasapi/stream.rs、src/sample_format.rs、src/lib.rs、UPGRADING.md，以及 v0.18.2 对照。本课会出声，不开麦克风。未在 Windows 上试听或运行。</footer>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>
