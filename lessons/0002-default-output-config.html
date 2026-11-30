@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 课：默认输出配置</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="course">cpal 学习 · 第 2 课 · <a href="../index.html">课程首页</a> · <a href="0001-enumerate.html">第 1 课</a> · <a href="../reference/host-device-stream.html">Host / Device / Stream</a></header>
+<h1>默认输出配置</h1>
+<p class="lede">上一课已经列出主机和设备。本课在你自己的 Rust 程序里读取默认输出设备和它的 <code>default_output_config</code>，再看 <code>supported_output_configs</code>。不调用 <code>build_*_stream</code>，不调用 <code>start</code>，不播放，不录音。</p>
+
+<h2>该读哪几个类型</h2>
+<p>钉死提交仍是 <a href="https://github.com/RustAudio/cpal/commit/99ec27f29a5c8498d21902970a66dd5233bb1653"><code>99ec27f29a5c8498d21902970a66dd5233bb1653</code></a>。树内版本 0.19.0，尚未发布；crates.io 稳定版仍是 0.18.2。本课用到的查询 API 两边签名相同，只在 WASAPI 列出的采样格式集合上有差别，见文末。</p>
+<p>先拿默认主机，再拿默认输出设备：</p>
+<ul>
+<li><code>cpal::default_host()</code> 在 Windows 上构造 WASAPI 主机，无需 feature。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L202-L205"><code>src/lib.rs</code></a> 再导出这个函数。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/platform.rs#L958-L978"><code>src/platform.rs</code></a> 的 Windows <code>default_host</code> 调用 <code>WasapiHost::new()</code>。</li>
+<li><code>host.default_output_device()</code> 返回 <code>Option&lt;Device&gt;</code>。没有输出设备时是 <code>None</code>，不是 <code>Error</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L87-L98"><code>src/traits.rs</code></a> 写明 “Returns <code>None</code> if no output device is available.” WASAPI 先查 <code>GetDefaultAudioEndpoint(eRender, eConsole)</code>，没有端点就返回 <code>None</code>（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L1167-L1178"><code>device.rs</code> <code>current_default_endpoint</code></a>，<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L1330-L1333"><code>default_output_device</code></a>）。</li>
+</ul>
+<p>有了设备之后，读配置：</p>
+<ul>
+<li><code>device.default_output_config()</code> 返回 <code>Result&lt;SupportedStreamConfig, Error&gt;</code>。这是一条已经选定采样率的具体配置，带 <code>channels</code>、<code>sample_rate</code>、<code>buffer_size</code>、<code>sample_format</code>。用方法读：<code>channels()</code>、<code>sample_rate()</code>、<code>buffer_size()</code>、<code>sample_format()</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L232-L243"><code>src/traits.rs</code></a>；类型在 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L524-L581"><code>src/lib.rs</code></a>。</li>
+<li>这里的 <code>buffer_size</code> 是 <code>SupportedBufferSize</code>（<code>Range { min, max }</code> 或 <code>Unknown</code>），不是建流用的 <code>BufferSize</code>。<code>StreamConfig</code> 只有 <code>channels</code>、<code>sample_rate</code>、<code>buffer_size</code>（<code>Default</code> 或 <code>Fixed</code>），没有采样格式。采样格式留在 <code>SupportedStreamConfig</code> 上，建流时再按样本类型或 <code>SampleFormat</code> 另给。</li>
+<li><code>SupportedStreamConfig::config()</code>（以及 <code>Into&lt;StreamConfig&gt;</code>）会丢掉支持范围，把 <code>buffer_size</code> <strong>一律写成 <code>BufferSize::Default</code></strong>。本课不要建流，但先记住这件事。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L575-L581"><code>config()</code></a>。</li>
+<li><code>device.supported_output_configs()</code> 返回的是迭代器，元素是 <code>SupportedStreamConfigRange</code>：一条里有 <code>min_sample_rate</code> 和 <code>max_sample_rate</code>，要用 <code>with_max_sample_rate</code> 或 <code>with_sample_rate</code> 才能变成 <code>SupportedStreamConfig</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L205-L217"><code>src/traits.rs</code></a>；范围类型在 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L488-L498"><code>src/lib.rs</code></a>。</li>
+</ul>
+<p>WASAPI 上，<code>default_output_config</code> 来自 <code>IAudioClient::GetMixFormat</code>。映射失败时是 <code>ErrorKind::UnsupportedConfig</code>。对采集端点调用它，会得到 <code>ErrorKind::UnsupportedOperation</code>，消息是 <code>Device does not support output</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L766-L839"><code>device.rs</code> <code>default_format</code> / <code>default_output_config</code></a>。trait 文档还列了设备已断开时的 <code>DeviceNotAvailable</code>。用 <code>err.kind()</code> 读种类（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/error.rs#L161-L166"><code>src/error.rs</code></a>）。</p>
+<p>同一份 WASAPI 实现里，对采集端点调用 <code>supported_output_configs</code> 不会报错，而是返回空迭代器。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L753-L760"><code>device.rs</code></a>。这和 trait 文档里“不支持输出时可返回 <code>UnsupportedOperation</code>”并不矛盾：那是允许的错误种类，WASAPI 选择了空列表。输出端点上，每一项的 <code>min_sample_rate</code> 等于 <code>max_sample_rate</code>，按采样率和格式展开（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L729-L735"><code>device.rs</code></a>）。具体数值来自你的机器，课文不收录实录。</p>
+
+<h2>在自己的程序里打印</h2>
+<div class="note">
+<p>在你自己的程序目录里做。不要改上一课检出的 cpal 仓库，也不要把本机设备名或输出提交回课文仓。下面的命令只查询，不会出声，也不会打开麦克风。</p>
+</div>
+<p class="source">PowerShell。一行一条命令。先确认 <code>rustc --version</code> 至少是 1.85（钉死提交与 0.18.2 的 <code>rust-version</code> 都是 1.85）。</p>
+<pre><code>cargo new default-output-config
+Set-Location default-output-config</code></pre>
+<p>在 <code>Cargo.toml</code> 的 <code>[dependencies]</code> 下加上钉死提交，不要用 crates.io 的默认最新版来对这课的课文（若用 0.18.2，见文末格式差异）：</p>
+<pre><code>cpal = { git = "https://github.com/RustAudio/cpal", rev = "99ec27f29a5c8498d21902970a66dd5233bb1653" }</code></pre>
+<p>把 <code>src/main.rs</code> 换成：</p>
+<pre><code>use cpal::traits::{DeviceTrait, HostTrait};
+
+fn main() -> Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        eprintln!("no default output device");
+        return Ok(());
+    };
+
+    println!("id: {}", device.id()?);
+    println!("description: {}", device.description()?);
+
+    let config = device.default_output_config()?;
+    println!("channels: {}", config.channels());
+    println!("sample_rate: {}", config.sample_rate());
+    println!("buffer_size: {:?}", config.buffer_size());
+    println!("sample_format: {}", config.sample_format());
+
+    println!("supported output configs:");
+    for range in device.supported_output_configs()? {
+        println!("  {range:?}");
+    }
+
+    Ok(())
+}</code></pre>
+<pre><code>cargo run</code></pre>
+<p>需要 <code>HostTrait</code> 和 <code>DeviceTrait</code> 都进作用域，方法才找得到。若没有默认输出设备，程序打印 <code>no default output device</code> 后正常退出，这是 <code>Option</code>，不是失败。官方例子 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/examples/beep.rs#L104-L108"><code>examples/beep.rs</code></a> 也是先读 <code>default_output_config</code> 再打印；它后面会建流并出声，本课不要运行那个例子。</p>
+
+<h2>本课不做的事</h2>
+<p>不要调用 <code>build_output_stream</code> 或 <code>start</code>。不要运行 <code>beep</code>、<code>synth_tones</code>、<code>record_wav</code>、<code>feedback</code>。那些会出声或打开输入。下一课再谈音调。</p>
+<p>若依赖的是已发布的 0.18.2，本课这些查询方法的签名与字段都在，不必改示例代码。差别只在 WASAPI 的 <code>supported_output_configs</code>：钉死提交列出 <code>U8</code>、<code>I16</code>、<code>I24</code>、<code>I32</code>、<code>F32</code>；0.18.2 另外还列出 <code>I64</code> 和 <code>F64</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L1354-L1360">钉死提交的格式表</a>；<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/host/wasapi/device.rs#L1334-L1342">0.18.2 的格式表</a>。</p>
+
+<h2>小题</h2>
+<div class="quiz" data-ok="对。default_output_config 返回的是已经选定采样率与采样格式的 SupportedStreamConfig。" data-bad="不对。StreamConfig 没有采样格式；Range 还是区间；本课也不建流。">
+<p class="q"><code>device.default_output_config()</code> 成功时得到什么？</p>
+<button type="button" data-ok="1">一条已经选定采样格式的具体配置</button>
+<button type="button">一条并不包含采样格式的建流参数</button>
+<button type="button">一组采样率仍是区间的范围配置项</button>
+<button type="button">一条已经构建完成但尚未启动的流</button>
+<p class="fb"></p>
+</div>
+
+<nav class="next"><a href="0001-enumerate.html">第 1 课：列出主机、设备和配置</a><a href="0003-output-stream-beep.html">第 3 课：用回调向默认输出写入音调（beep）</a></nav>
+<footer>2026-12-01（Asia/Tokyo）· 依据 cpal 99ec27f 的 src/lib.rs、src/traits.rs、src/platform.rs、src/host/wasapi.rs、src/host/wasapi/device.rs、src/error.rs。本课无录音、不建流。</footer>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>
