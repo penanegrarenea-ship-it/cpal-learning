@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 课：列出主机、设备和配置</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="course">cpal 学习 · 第 1 课 · <a href="../reference/host-device-stream.html">Host / Device / Stream</a></header>
+<h1>列出主机、设备和配置</h1>
+<p class="lede">本课只运行上游例子 <code>enumerate</code>。它查询主机、设备和配置。它不调用 <code>build_*_stream</code>，不调用 <code>start</code>，不播放，不录音。</p>
+
+<h2>钉在哪一棵树</h2>
+<p>在你自己的目录里克隆 <a href="https://github.com/RustAudio/cpal">RustAudio/cpal</a>，检出 <a href="https://github.com/RustAudio/cpal/commit/99ec27f29a5c8498d21902970a66dd5233bb1653"><code>99ec27f29a5c8498d21902970a66dd5233bb1653</code></a>。提交时间是 2026-11-28 22:44（Asia/Tokyo），说明是 <code>add /.zed to .gitignore</code>。该树 <code>Cargo.toml</code> 的 <code>version = "0.19.0"</code>，<code>edition = "2024"</code>，<code>rust-version = "1.85"</code>。这个 0.19.0 还没有 GitHub Release，也还不是 crates.io 上的版本。</p>
+<p>crates.io 的 <code>max_stable_version</code> 与最新非预发布 Release 仍是 <a href="https://github.com/RustAudio/cpal/releases/tag/v0.18.2">v0.18.2</a>（crates.io 创建时间 2026-08-16 18:02 UTC，即 2026-08-17 03:02 Asia/Tokyo）。<code>enumerate</code> 例子在 0.18.2 和这个提交之间几乎只改了打印格式，两边都只列清单。本课仍要求检出钉死提交，因为 <a href="../reference/host-device-stream.html">速查</a>按这棵树的 <code>start</code> / <code>stop</code>、<code>CallbackInfo</code> 和 duplex 来写。</p>
+
+<h2>在 Windows 11 上运行</h2>
+<div class="note">
+<p>下面的命令不会出声，也不会打开麦克风。它只打印主机、设备和配置。不要把克隆目录、命令输出或本机路径提交回这个课文仓，也不要改上游仓库。</p>
+</div>
+<p>先确认 <code>rustc --version</code> 至少是 1.85。README 写明 WASAPI 的最低系统是 Windows 10，Windows 11 在这个范围内。默认 features 为空，Windows 上的默认后端就是 WASAPI，不用加 feature。CI 的 <code>windows</code> job 在 <code>windows-latest</code> 上对 default features 跑 <code>cargo test</code> 和 <code>cargo check --examples</code>。</p>
+<p class="source">PowerShell。一行一条命令。</p>
+<pre><code>git clone https://github.com/RustAudio/cpal.git
+Set-Location cpal
+git checkout 99ec27f29a5c8498d21902970a66dd5233bb1653
+cargo run --example enumerate</code></pre>
+<p>检出这个提交后是 detached HEAD。只在这个目录里编译运行例子，不要在这里提交。ASIO 和 JACK 都是可选 feature，本课不要打开它们。</p>
+
+<h2>输出是按什么顺序打的</h2>
+<p><a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/examples/enumerate.rs"><code>examples/enumerate.rs</code></a> 的顺序是：</p>
+<ol>
+<li><code>cpal::ALL_HOSTS</code>：编译进当前目标的主机。<code>{:?}</code> 打的是枚举变体名。</li>
+<li><code>cpal::available_hosts()</code>：其中 <code>is_available()</code> 为真的主机。</li>
+<li>对每个可用主机：<code>host_id.name()</code>，再用 <code>host_from_id</code> 得到 <code>Host</code>。</li>
+<li>默认输入、默认输出设备的 ID。<code>default_input_device</code> / <code>default_output_device</code> 在没有对应设备时返回 <code>None</code>，例子就打印 <code>None</code>。</li>
+<li><code>host.devices()</code>。文档写明系统不支持音频时迭代器可以是空的。</li>
+<li>每台设备：<code>id()</code>、<code>description()</code>、默认输入/输出配置、全部支持的输入/输出配置。</li>
+</ol>
+<p>在 Windows、默认 features 下，<code>platform.rs</code> 只编进 WASAPI。<code>HostId::name()</code> 返回 <code>WASAPI</code>，<code>Display</code> 再转成小写，所以设备 ID 的形状是 <code>wasapi:&lt;设备标识&gt;</code>。<code>{:?}</code> 打印的主机列表是变体 <code>Wasapi</code>，不是小写字符串。</p>
+<p><code>description()</code> 的 <code>Display</code> 先写名称，有厂商就加括号，类型不是 Unknown 就加方括号，接口不是 Unknown 就加 <code>via</code>。具体名称来自你的机器。课文不收录任何一台电脑的输出。</p>
+<pre><code>Supported hosts:
+  [Wasapi]
+Available hosts:
+  [Wasapi]
+WASAPI
+  Default Input Device:
+    Some("wasapi:&lt;设备标识&gt;")
+  Default Output Device:
+    Some("wasapi:&lt;设备标识&gt;")
+  Devices:
+  1. wasapi:&lt;设备标识&gt; (&lt;名称&gt;)</code></pre>
+<p class="source">这是打印格式，尖括号是占位，不是某台机器的实录。没有默认设备时，对应行是 <code>None</code>。</p>
+<p>配置行是 <code>SupportedStreamConfig</code> 的 <code>Debug</code>：<code>channels</code>、<code>sample_rate</code>、<code>buffer_size</code>、<code>sample_format</code>。采样格式在这个类型上，不在 <code>StreamConfig</code> 上。<code>StreamConfig</code> 只有 <code>channels</code>、<code>sample_rate</code> 和 <code>buffer_size</code>（<code>Default</code> 或 <code>Fixed</code>）。</p>
+<p>WASAPI 里，输出端点的 <code>default_input_config</code> 返回 <code>ErrorKind::UnsupportedOperation</code>（<code>Device does not support input</code>），采集端点的 <code>default_output_config</code> 同理。例子用 <code>if let Ok</code>，所以扬声器上通常没有 “Default input stream config” 这一行。非采集端点的 <code>supported_input_configs</code> 返回空迭代器，例子也不打印错误行。空，在这里是方向不匹配，不是枚举失败。</p>
+
+<h2>本课不做的事</h2>
+<p>上游还有 <code>beep</code>、<code>synth_tones</code>、<code>record_wav</code>、<code>feedback</code>、<code>duplex</code>。本课不给出它们的命令。前两个会出声，<code>record_wav</code> 会打开输入，<code>feedback</code> 会把输入送到输出。不要为了试声音去跑它们。</p>
+<p>这棵树里，<code>build_*_stream</code> 返回的流是停着的。要让回调开始，调用 <code>StreamTrait::start</code>。<code>play</code> 还在，属性写着自 0.19.0 起弃用，默认实现转到 <code>start</code>。已发布的 0.18.2 只有 <code>play</code>，没有 <code>start</code>，没有可排空的 <code>stop</code>，没有 <code>build_duplex_stream</code>，<code>ErrorKind::Xrun</code> 仍在。对照表在速查页。</p>
+
+<h2>小题</h2>
+<div class="quiz" data-ok="对。Windows 默认 features 的默认后端是 WASAPI。" data-bad="不对。再看平台表和 platform.rs 的 Windows default_host。">
+<p class="q">钉死提交里，Windows 默认 features 的默认后端是哪一个？</p>
+<button type="button" data-ok="1">WASAPI，系统自带无需 feature</button>
+<button type="button">ALSA，不是 Windows 的默认后端</button>
+<button type="button">ASIO，需 feature，不是默认后端</button>
+<button type="button">JACK，需 feature，不是默认后端</button>
+<p class="fb"></p>
+</div>
+<div class="quiz" data-ok="对。enumerate 只查询，不建立流。" data-bad="不对。本课的例子不播放，也不打开输入。">
+<p class="q"><code>cargo run --example enumerate</code> 做的是哪一件？</p>
+<button type="button">向默认扬声器播放一段测试用蜂鸣</button>
+<button type="button" data-ok="1">只列出主机、设备和配置，不建流</button>
+<button type="button">打开默认输入，录制三秒 wav</button>
+<button type="button">把输入立刻回放到输出，会有啸叫</button>
+<p class="fb"></p>
+</div>
+<div class="quiz" data-ok="对。这棵树里 start 是正式名字，play 转到 start。" data-bad="不对。看 StreamTrait：start 开始，play 自 0.19.0 起弃用。">
+<p class="q">在钉死的这棵树里，让一条已经建好的流开始工作，该调用什么？</p>
+<button type="button">调用 play；这棵树里没有 start</button>
+<button type="button">不用调用；build 之后流已经自动在跑</button>
+<button type="button">调用 pause；这棵树里并没有开始方法</button>
+<button type="button" data-ok="1">调用 start；play 只是弃用别名</button>
+<p class="fb"></p>
+</div>
+
+<nav class="next"><a href="../index.html">课程首页</a><a href="../reference/host-device-stream.html">Host / Device / Stream</a></nav>
+<footer>2026-11-30（Asia/Tokyo）· 依据 cpal 99ec27f 的 examples/enumerate.rs、src/platform.rs、src/host/wasapi/device.rs、src/traits.rs。本课无录音。</footer>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

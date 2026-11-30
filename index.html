@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cpal 学习</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="course">cpal 学习 · 钉死 99ec27f · <a href="https://github.com/RustAudio/cpal">上游仓库</a></header>
+
+<h1>cpal 学习</h1>
+<p class="lede">用 RustAudio/cpal 做跨平台音频输入与输出。这是公开课文，不是 cpal 库。页面是静态 HTML，不在浏览器里跑 cpal，也不托管音频。</p>
+
+<p>源码钉在提交 <a href="https://github.com/RustAudio/cpal/commit/99ec27f29a5c8498d21902970a66dd5233bb1653"><code>99ec27f29a5c8498d21902970a66dd5233bb1653</code></a>（2026-11-28 22:44，Asia/Tokyo）。该树 <code>Cargo.toml</code> 为未发布的 <code>0.19.0</code>。crates.io 与 GitHub Releases 的最新稳定版仍是 <a href="https://github.com/RustAudio/cpal/releases/tag/v0.18.2">0.18.2</a>。课文按钉死提交写：<code>start</code> / <code>stop</code>、<code>CallbackInfo</code>、duplex。0.18.2 的差异写在速查里。</p>
+
+<h2>课程</h2>
+<ol>
+<li><a href="lessons/0001-enumerate.html">0001 列出主机、设备和配置</a></li>
+</ol>
+
+<h2>参考</h2>
+<ul>
+<li><a href="reference/host-device-stream.html">Host / Device / Stream 与钉死提交的 API</a></li>
+</ul>
+
+<h2>这个仓库里有什么</h2>
+<p>只有课文。个人进度、录音、密钥、本机路径不要提交到这里。上游是 <a href="https://github.com/RustAudio/cpal">RustAudio/cpal</a>，本仓不修改它。</p>
+<p class="source">静态文件在仓库根目录。Pages 若从 <code>main</code> 根目录开通，首页预计为 <a href="https://penanegrarenea-ship-it.github.io/cpal-learning/">penanegrarenea-ship-it.github.io/cpal-learning</a>。开通 Pages 不在本课文的范围内。</p>
+
+<footer>材料对应 cpal 提交 99ec27f（树内 0.19.0，未发布）· 稳定版 0.18.2</footer>
+</body>
+</html>
