@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Host / Device / Stream</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="course">cpal 学习 · 速查 · <a href="../lessons/0001-enumerate.html">第 1 课</a></header>
+<h1>Host、Device、Stream</h1>
+<p class="lede">短表，对应提交 <a href="https://github.com/RustAudio/cpal/commit/99ec27f29a5c8498d21902970a66dd5233bb1653"><code>99ec27f</code></a>。树内版本 0.19.0，尚未发布。稳定版仍是 0.18.2。</p>
+
+<h2>三条线</h2>
+<pre><code>available_hosts / host_from_id / default_host
+        → Host
+            → Device
+                → Stream</code></pre>
+<table>
+<thead><tr><th>类型</th><th>这棵树里先记住的方法</th></tr></thead>
+<tbody>
+<tr>
+<td><code>Host</code></td>
+<td><code>devices</code>、<code>device_by_id</code>、<code>default_input_device</code>、<code>default_output_device</code>。后两个没有设备时返回 <code>None</code>。<code>devices</code> 的迭代器可以是空的。</td>
+</tr>
+<tr>
+<td><code>Device</code></td>
+<td><code>id</code>、<code>description</code>、<code>supported_input_configs</code>、<code>supported_output_configs</code>、<code>default_input_config</code>、<code>default_output_config</code>。建流用 <code>build_input_stream</code> / <code>build_output_stream</code>（以及 raw 形式）。<code>build_*_stream</code> 返回的流是停着的，回调要等 <code>start</code>。</td>
+</tr>
+<tr>
+<td><code>Stream</code></td>
+<td><code>start</code> 开始或恢复。<code>play</code> 自 0.19.0 起弃用，默认实现转到 <code>start</code>。<code>pause</code> 尽快停回调，不等缓冲播完。<code>stop(timeout)</code> 在输出上先排空再停：<code>None</code> 等到排完，<code>Some(Duration::ZERO)</code> 立刻停。输入流上 <code>stop</code> 立刻停，并忽略 timeout。丢掉 <code>Stream</code> 也是立刻停，不排空。<code>buffer_size</code>、<code>now</code> 查询缓冲与时钟。</td>
+</tr>
+</tbody>
+</table>
+<p><code>StreamConfig</code> 的字段是 <code>channels</code>、<code>sample_rate</code>、<code>buffer_size</code>。<code>BufferSize</code> 是 <code>Default</code> 或 <code>Fixed(帧数)</code>。采样格式在 <code>SupportedStreamConfig</code> 上，建流时由样本类型或 <code>SampleFormat</code> 另给。</p>
+<p>统一错误是 <code>Error</code>，用 <code>kind()</code> 看 <code>ErrorKind</code>。这棵树删掉了 <code>ErrorKind::Xrun</code>。缓冲欠载或过载改由数据回调里的 <code>CallbackInfo::xrun()</code> 报告。<code>CallbackInfo::timestamp()</code> 给出 <code>StreamTimestamp</code>，字段是 <code>callback</code> 和 <code>device</code>（0.18 的 <code>capture</code> / <code>playback</code> 已合并成 <code>device</code>）。</p>
+
+<h2>Duplex</h2>
+<p><code>supports_duplex()</code> 的默认实现返回 <code>false</code>。它比“设备同时有输入和输出”更严：要的是同一个设备级回调里采集并播放。<code>build_duplex_stream_raw</code> 的默认实现返回 <code>ErrorKind::UnsupportedOperation</code>，消息是 <code>duplex streams are not supported by this device</code>。</p>
+<p>未发布变更日志写明 duplex 已接到 ALSA、JACK、WebAudio、AudioWorklet。WASAPI 的 <code>Device</code> 没有覆盖 <code>supports_duplex</code>，所以仍是默认 <code>false</code>。在 Windows 上不要假设 WASAPI 有这一路原生双工。</p>
+<p><code>DuplexStreamConfig</code> 的字段是 <code>input_channels</code>、<code>output_channels</code>、<code>sample_rate</code>、<code>buffer_size</code>。一次回调带 <code>DuplexCallbackInfo</code>，里面各有一份输入和输出的 <code>CallbackInfo</code>。</p>
+
+<h2>Windows 与 WASAPI</h2>
+<p>README 的平台表：Windows 的默认后端是 WASAPI，可选后端是 ASIO 和 JACK。ASIO、JACK 都要 feature。默认 features 为空。<code>src/host/wasapi.rs</code> 写着 “Default backend on Windows”，<code>is_available()</code> 在 Windows 上恒为真。<code>src/platform.rs</code> 的 Windows <code>default_host()</code> 构造 <code>WasapiHost</code>。</p>
+<p>公开 API 里没有 exclusive 开关。建流时输入和输出都把 <code>IAudioClient::Initialize</code> 的共享模式设为 <code>AUDCLNT_SHAREMODE_SHARED</code>。源码注释是 “We always create voices in shared mode”。<code>AUDCLNT_E_EXCLUSIVE_MODE_ONLY</code> 和 <code>AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED</code> 映射到 <code>ErrorKind::UnsupportedConfig</code>。0.18.0 的 Release 说明把 “Exclusive mode on CoreAudio and WASAPI” 列在面向 0.19 的目标里；这棵树的 Unreleased 变更日志没有把它写成已交付。</p>
+<p>输出流另外带 <code>AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM</code>，注释说明 Initialize 因此接受混音器能转的格式。采集不带这个标志，只接受原生格式。把 WASAPI 输出端点当作输入来建流时，会加上 <code>AUDCLNT_STREAMFLAGS_LOOPBACK</code>，模块文档称为透明的 loopback。第 1 课的 <code>enumerate</code> 不建流，不会走到这里。</p>
+<p>官方支持不是只有 Linux。同一份 README 列出 Android、BSD、iOS、Linux、macOS、tvOS、visionOS、WebAssembly 和 Windows。Linux 的默认后端是 ALSA（编进 PipeWire 或 PulseAudio 且当时可用时，<code>default_host</code> 会先试那两个）。例子也不只在 Linux 上编译：<code>enumerate</code> 没有 <code>required-features</code>，Windows CI 会 <code>cargo check --examples</code>。</p>
+
+<h2>和 0.18.2 对照</h2>
+<table>
+<thead><tr><th></th><th>钉死提交（树内 0.19.0）</th><th>已发布 0.18.2</th></tr></thead>
+<tbody>
+<tr><td>发布</td><td><code>Cargo.toml</code> 写 0.19.0，无 Release，不在 crates.io</td><td>GitHub tag <code>v0.18.2</code>，crates.io 最新稳定版</td></tr>
+<tr><td>开始一条流</td><td><code>start</code>；<code>play</code> 弃用并转发</td><td><code>StreamTrait::play</code>。没有 <code>start</code></td></tr>
+<tr><td>结束</td><td><code>stop(timeout)</code> 可排空输出缓冲</td><td>没有 <code>stop</code>，也就没有这次排空</td></tr>
+<tr><td>双工</td><td><code>build_duplex_stream</code>，默认不支持</td><td><code>traits.rs</code> 里没有 <code>build_duplex_stream</code></td></tr>
+<tr><td>欠载 / 过载</td><td><code>CallbackInfo::xrun()</code>；<code>ErrorKind::Xrun</code> 已删除</td><td><code>ErrorKind::Xrun</code> 仍在，说明是 buffer underrun or overrun</td></tr>
+<tr><td>回调信息</td><td>统一的 <code>CallbackInfo</code></td><td><code>InputCallbackInfo</code> / <code>OutputCallbackInfo</code></td></tr>
+</tbody>
+</table>
+<p>WASAPI 采集的 <code>xrun()</code> 文档表标为 same-cycle。升级指南写明 WASAPI 播放方向和 iOS 没有 xrun 信号，那些路径上 <code>xrun()</code> 恒为 <code>false</code>。</p>
+
+<h2>依据</h2>
+<ul class="source">
+<li><a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/Cargo.toml">Cargo.toml</a></li>
+<li><a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/README.md">README.md</a> 平台表</li>
+<li><a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs">src/traits.rs</a></li>
+<li><a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs">src/lib.rs</a> 的 <code>StreamConfig</code>、<code>BufferSize</code></li>
+<li><a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/timestamp.rs">src/timestamp.rs</a> 的 <code>CallbackInfo</code></li>
+<li><a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/platform.rs">src/platform.rs</a> Windows <code>default_host</code></li>
+<li><a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi.rs">src/host/wasapi.rs</a></li>
+<li><a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs">src/host/wasapi/device.rs</a></li>
+<li><a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/CHANGELOG.md">CHANGELOG.md</a> Unreleased</li>
+<li><a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/UPGRADING.md">UPGRADING.md</a></li>
+<li><a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/.github/workflows/platforms.yml">platforms.yml</a> 的 windows job</li>
+<li><a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/traits.rs">v0.18.2 traits.rs</a> 与 <a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/error.rs">error.rs</a></li>
+<li><a href="https://github.com/RustAudio/cpal/releases/tag/v0.18.0">v0.18.0 Release</a> 的 “Looking Ahead to v0.19”</li>
+<li><a href="https://crates.io/crates/cpal">crates.io/crates/cpal</a></li>
+</ul>
+
+<nav class="next"><a href="../index.html">课程首页</a><a href="../lessons/0001-enumerate.html">第 1 课</a></nav>
+<footer>不运行 cpal，不托管音频。</footer>
+</body>
+</html>
