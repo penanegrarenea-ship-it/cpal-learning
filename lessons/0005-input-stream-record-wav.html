@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 5 课：输入流与录音（record_wav）</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="course">cpal 学习 · 第 5 课 · <a href="../index.html">课程首页</a> · <a href="0004-wasapi-shared-and-errors.html">第 4 课</a> · <a href="../reference/host-device-stream.html">Host / Device / Stream</a></header>
+<h1>输入流与录音（record_wav）</h1>
+<p class="lede">上一课弄清了 WASAPI 始终是共享模式，以及采集不加 <code>AUTOCONVERTPCM</code>。本课在你自己的程序里调用 <code>build_input_stream</code>，用默认输入设备录大约 3 秒到当前目录的 <code>recorded.wav</code>，再显式 <code>stop</code>、<code>drop</code> 和 <code>finalize()</code>。会打开麦克风。代码由你在本机跑，课程环境不会开麦，也不会代跑。</p>
+
+<div class="note">
+<p><strong>会打开麦克风，并在当前目录生成个人录音 <code>recorded.wav</code>。</strong>先到 Windows 11 的「设置 → 隐私和安全性 → 麦克风」打开麦克风访问，并允许桌面应用使用麦克风。第一次在 PowerShell 或 Windows Terminal 里运行时，系统可能弹出授权。拒绝后，建流或 <code>start</code> 可能失败。录音开始后任务栏常会显示麦克风指示。程序会 <code>start()</code>，睡约 3 秒，再 <code>stop</code>、<code>drop</code>、<code>finalize()</code> 后退出。若要立刻停，在终端按 <code>Ctrl+C</code>：进程结束，流被 <code>drop</code>，<code>finalize</code> 不一定跑到，文件头可能不完整。不要运行官方 <code>examples/record_wav.rs</code>，也不要把输出设备拿去 <code>build_input_stream</code>（那是第 4 课说的 loopback，录的是扬声器回放，不是麦克风）。<strong>不要把 <code>recorded.wav</code> 提交到公开课程仓库或 GitHub Pages，也不要贴到 Notion。</strong></p>
+</div>
+
+<h2>建输入流、写 wav 和停止</h2>
+<p>钉死提交仍是 <a href="https://github.com/RustAudio/cpal/commit/99ec27f29a5c8498d21902970a66dd5233bb1653"><code>99ec27f29a5c8498d21902970a66dd5233bb1653</code></a>。树内版本 0.19.0，尚未发布；crates.io 稳定版仍是 0.18.2。本课用到的生命周期和过载报告两边差别很大，见文末。对照的官方例子是 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/examples/record_wav.rs"><code>examples/record_wav.rs</code></a>，本课不运行它；下面的练习是更小的独立程序：不依赖 <code>clap</code> / <code>anyhow</code>，不回退到输出配置，录完用 <code>stop</code> 再 <code>drop</code>，文件写到当前目录。</p>
+<ul>
+<li>用 <code>default_host()</code> 和 <code>default_input_device()</code> 取默认采集设备。没有设备时是 <code>None</code>，不是 <code>Error</code>。<code>default_input_config()</code> 才是 <code>Result</code>，成功时得到已经选定采样格式的 <code>SupportedStreamConfig</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L85"><code>HostTrait::default_input_device</code></a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L230"><code>DeviceTrait::default_input_config</code></a>；WASAPI 实现按 <code>eCapture</code> 取 <code>GetMixFormat</code>，对渲染端点返回 <code>UnsupportedOperation</code>（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L819-L827"><code>device.rs</code></a>）。官方例子在 <code>supports_input()</code> 为假时会改用 <code>default_output_config()</code>，再 <code>build_input_stream</code>，那就是 loopback。本课示例没有这条回退。</li>
+<li><code>DeviceTrait::build_input_stream</code> 的签名是 <code>config: StreamConfig</code>（按值）、数据回调 <code>FnMut(&amp;[T], &amp;CallbackInfo)</code>、错误回调 <code>FnMut(Error)</code>、<code>timeout: Option&lt;Duration&gt;</code>。最后一个 <code>timeout</code> 只约束后端<strong>初始化</strong>流时要等多久，和后面的 <code>stop(timeout)</code> 不是同一个参数。<code>None</code> 表示一直等。输入回调拿到的是只读切片，不是输出那种 <code>&amp;mut [T]</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L362-L416"><code>src/traits.rs</code></a>。</li>
+<li>采样格式不在 <code>StreamConfig</code> 里，要按 <code>sample_format()</code> 分成具体的 <code>T</code> 再建流。官方 <code>record_wav</code> 只处理 <code>I8</code>、<code>I16</code>、<code>I32</code>、<code>F32</code>（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/examples/record_wav.rs#L131-L172"><code>record_wav.rs</code></a>）。Windows 上默认混音格式常见是 <code>F32</code>，本课示例同样只覆盖这四种；若是 <code>I24</code> 或其他格式，程序会打印 <code>unsupported sample format</code> 并退出，不写文件。</li>
+<li>建出来的流是停着的，必须再调用 <code>stream.start()</code>，数据回调才会开始跑。<code>play()</code> 从 0.19.0 起只是已弃用的别名。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L673-L697"><code>StreamTrait::start</code> / <code>play</code></a>。</li>
+<li>对<strong>采集流</strong>，文档写明 <code>stop(timeout)</code> <strong>总是立刻停下</strong>，<code>timeout</code> 会被忽略。排空只对输出有意义。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L722-L755"><code>StreamTrait::stop</code></a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/UPGRADING.md#L25-L39"><code>UPGRADING.md</code></a>。官方 <code>record_wav</code> 睡完后是 <code>drop(stream)</code>，没有调用 <code>stop</code>（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/examples/record_wav.rs#L175-L180"><code>record_wav.rs</code></a>）。本课示例显式 <code>stop</code>，再 <code>drop</code> 等待工作线程退出，然后 <code>finalize()</code>。WASAPI 的 <code>stop</code> 会先把 <code>skip_callback</code> 置位，再按 <code>fill_usec</code> 与 timeout 的较短者 sleep；<code>fill_usec</code> 只在输出路径的 <code>process_output</code> 里更新，采集流构造时是 0（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L946"><code>device.rs</code></a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/stream.rs#L532-L550"><code>StreamTrait::stop</code></a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/stream.rs#L981-L991"><code>process_output</code></a>），所以 Windows 上这次 sleep 实际是 0，与「采集立刻停」的文档一致。</li>
+<li>钉死提交里，缓冲过载通过数据回调上的 <code>CallbackInfo::xrun()</code> 观察，不再走 <code>error_callback</code>。<strong>WASAPI 采集路径确实会报告 overrun</strong>：<code>IAudioCaptureClient::GetBuffer</code> 之后，若 <code>device_position != 0</code>（注释写明不连续标志在 <code>Start</code> 后第一次 <code>GetBuffer</code> 上未定义）并且带有 <code>AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY</code>，就把 <code>xrun: true</code> 交给回调。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/stream.rs#L923-L955"><code>process_input</code></a>。输出路径仍然写死 <code>xrun: false</code>（第 3 课已核对）。官方例子在 <code>xrun()</code> 为真时打印 <code>input overrun: recording has a gap</code>，本课示例同样保留这行。</li>
+<li>采集与输出的格式差别和第 4 课相同：输出 <code>Initialize</code> 加 <code>AUTOCONVERTPCM</code>，非原生格式也可能被接受；采集不加该标志，只接受设备原生格式。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L666-L669">格式差别注释</a>；采集 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L864-L890"><code>Initialize</code>（共享，无 <code>AUTOCONVERTPCM</code>）</a>。所以这里直接用 <code>default_input_config()</code> 转成 <code>StreamConfig</code>，不要随便改采样率或声道。</li>
+<li>写 wav 用 <code>hound::WavWriter</code>（官方例子钉的是 <code>hound = "3.5"</code>）。先按配置填 <code>WavSpec</code>（声道、采样率、位深、整数/浮点），再把 writer 放进 <code>Arc&lt;Mutex&lt;Option&lt;WavWriter&lt;BufWriter&lt;File&gt;&gt;&gt;&gt;&gt;</code> 分给回调。回调里用 <code>try_lock()</code>：拿不到锁就跳过这一包，避免在实时线程上阻塞；主线程在 <code>stop</code> / <code>drop</code> 之后 <code>lock()</code>、<code>take()</code>，再 <code>finalize()</code> 把文件头里的长度写完整。crate 文档要求数据回调里不要分配、加锁、阻塞或做 I/O，应把样本交给无锁环形缓冲区，由后台线程写盘（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L102-L106"><code>src/lib.rs</code></a>）。官方例子和本课示例都在回调里 <code>try_lock</code> 并 <code>write_sample</code>，<strong>这只适合教学小例子，不要当成实时音频的写法。</strong></li>
+</ul>
+
+<h2>在自己的程序里录约 3 秒</h2>
+<div class="note">
+<p>在你自己的程序目录里做。不要改上一课检出的 cpal 仓库。下面的程序<strong>会打开麦克风</strong>，并在当前目录写下 <code>recorded.wav</code>。先检查麦克风隐私设置，再 <code>cargo run</code>。要立刻停就按 <code>Ctrl+C</code>。<strong>不要把生成的 <code>recorded.wav</code> 提交到任何公开仓库或 Pages。</strong></p>
+</div>
+<p class="source">PowerShell。一行一条命令。先确认 <code>rustc --version</code> 至少是 1.85。</p>
+<pre><code>cargo new record-wav-demo
+Set-Location record-wav-demo</code></pre>
+<p>在 <code>Cargo.toml</code> 的 <code>[dependencies]</code> 下加上钉死提交和 <code>hound</code>（若用 crates.io 0.18.2，必须改生命周期 API，见文末，不要直接粘这段代码）：</p>
+<pre><code>cpal = { git = "https://github.com/RustAudio/cpal", rev = "99ec27f29a5c8498d21902970a66dd5233bb1653" }
+hound = "3.5"</code></pre>
+<p>把 <code>src/main.rs</code> 换成：</p>
+<pre><code>use std::{
+    fs::File,
+    io::BufWriter,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{
+    CallbackInfo, Sample, SampleFormat, SizedSample, SupportedStreamConfig,
+};
+
+fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let host = cpal::default_host();
+    let Some(device) = host.default_input_device() else {
+        eprintln!("no default input device");
+        return Ok(());
+    };
+
+    let supported = device.default_input_config()?;
+    println!("id: {}", device.id()?);
+    println!("description: {}", device.description()?);
+    println!("sample_format: {}", supported.sample_format());
+
+    match supported.sample_format() {
+        SampleFormat::I8 =&gt; run::&lt;i8&gt;(&amp;device, supported)?,
+        SampleFormat::I16 =&gt; run::&lt;i16&gt;(&amp;device, supported)?,
+        SampleFormat::I32 =&gt; run::&lt;i32&gt;(&amp;device, supported)?,
+        SampleFormat::F32 =&gt; run::&lt;f32&gt;(&amp;device, supported)?,
+        sample_format =&gt; eprintln!("unsupported sample format: {sample_format}"),
+    }
+
+    Ok(())
+}
+
+fn run&lt;T&gt;(
+    device: &amp;cpal::Device,
+    supported: SupportedStreamConfig,
+) -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt;
+where
+    T: SizedSample + hound::Sample,
+{
+    // 写到当前目录。这是本机个人录音，不要提交到公开仓库或 Pages。
+    const PATH: &amp;str = "recorded.wav";
+    let spec = wav_spec_from_config(&amp;supported);
+    let writer = hound::WavWriter::create(PATH, spec)?;
+    let writer = Arc::new(Mutex::new(Some(writer)));
+    let writer_2 = writer.clone();
+
+    let err_fn = |err: cpal::Error| eprintln!("Stream error: {err}");
+
+    let stream = device.build_input_stream(
+        supported.into(),
+        move |data: &amp;[T], info: &amp;CallbackInfo| {
+            if info.xrun() {
+                eprintln!("input overrun: recording has a gap");
+            }
+            write_input_data(data, &amp;writer_2);
+        },
+        err_fn,
+        None,
+    )?;
+
+    println!("Begin recording...");
+    stream.start()?;
+    std::thread::sleep(Duration::from_secs(3));
+    stream.stop(Some(Duration::from_millis(200)))?;
+    drop(stream);
+    writer.lock().unwrap().take().unwrap().finalize()?;
+    println!("wrote {PATH}");
+    println!("this is a personal recording; do not commit it to a public repo or Pages");
+    Ok(())
+}
+
+fn wav_spec_from_config(config: &amp;SupportedStreamConfig) -&gt; hound::WavSpec {
+    hound::WavSpec {
+        channels: config.channels() as _,
+        sample_rate: config.sample_rate() as _,
+        bits_per_sample: config.sample_format().bits_per_sample() as _,
+        sample_format: if config.sample_format().is_float() {
+            hound::SampleFormat::Float
+        } else {
+            hound::SampleFormat::Int
+        },
+    }
+}
+
+type WavWriterHandle = Arc&lt;Mutex&lt;Option&lt;hound::WavWriter&lt;BufWriter&lt;File&gt;&gt;&gt;&gt;&gt;;
+
+fn write_input_data&lt;T&gt;(input: &amp;[T], writer: &amp;WavWriterHandle)
+where
+    T: Sample + hound::Sample,
+{
+    // 回调里加锁并写盘只适合这个教学小例子。
+    if let Ok(mut guard) = writer.try_lock() {
+        if let Some(writer) = guard.as_mut() {
+            for &amp;sample in input.iter() {
+                writer.write_sample(sample).ok();
+            }
+        }
+    }
+}</code></pre>
+<pre><code>cargo run</code></pre>
+<p>需要把 <code>HostTrait</code>、<code>DeviceTrait</code> 和 <code>StreamTrait</code> 都放进作用域，<code>start</code> / <code>stop</code> 才找得到。建流本身还不采集；漏掉 <code>start()</code>，文件会是空的或只有头。正常结束的顺序是 <code>stop</code> → <code>drop</code> → <code>finalize</code>。<code>Ctrl+C</code> 走的是立刻丢掉流的路，文件头不一定完整。跑完后可以在资源管理器里打开 <code>recorded.wav</code> 听一下，然后把它留在本机，不要提交。</p>
+
+<h2>和 crates.io 0.18.2 的差别</h2>
+<p>若依赖的是已发布的 0.18.2，不要原样使用上面的代码，至少改这几处：</p>
+<ul>
+<li>生命周期主方法是 <code>play()</code>，没有 <code>start()</code>，也没有 <code>stop(timeout)</code>。官方 0.18.2 的 <code>record_wav</code> 是 <code>play()</code>、睡约 3 秒，然后 <code>drop(stream)</code> 再 <code>finalize()</code>。<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/traits.rs#L451-L469"><code>StreamTrait</code></a>，<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/examples/record_wav.rs#L162-L167"><code>examples/record_wav.rs</code></a>。</li>
+<li>数据回调的 info 类型是 <code>&amp;InputCallbackInfo</code>，不是 <code>&amp;CallbackInfo</code>。它只有 <code>timestamp()</code>，没有 <code>xrun()</code>。时间戳字段叫 <code>capture</code>，不是后来的 <code>device</code>。官方 0.18.2 例子把 info 写成 <code>_: &amp;_</code>，完全没读它。<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/traits.rs#L261-L286"><code>build_input_stream</code></a>，<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/timestamp.rs#L67-L73"><code>InputCallbackInfo</code></a>，<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/examples/record_wav.rs#L131-L134"><code>record_wav.rs</code></a>。</li>
+<li>过载走 <code>error_callback</code>，种类是 <code>ErrorKind::Xrun</code>（仍是 <code>cpal::Error</code>，用 <code>err.kind()</code> 读）。0.18.2 里<strong>没有</strong>名为 <code>StreamError</code> 的类型。WASAPI 采集路径在同一条 <code>AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY</code> 判断为真时，向错误回调投递 <code>ErrorKind::Xrun</code>；输出路径没有对应信号。<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/error.rs#L78"><code>ErrorKind::Xrun</code></a>，<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/examples/record_wav.rs#L123-L128"><code>record_wav.rs</code> 的 <code>err_fn</code></a>，<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/host/wasapi/stream.rs#L819-L826"><code>process_input</code></a>。</li>
+<li><code>build_input_stream</code> 本身在 0.18.2 也是按值接收 <code>StreamConfig</code>，最后一个参数同样是初始化超时。升级说明见钉死树的 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/UPGRADING.md#L25-L42"><code>UPGRADING.md</code></a> 和 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/UPGRADING.md#L69-L91">过载报告一节</a>。</li>
+</ul>
+
+<h2>小题</h2>
+<div class="quiz" data-ok="对。钉死提交里，WASAPI 采集在 GetBuffer 之后看 AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY（Start 后第一次、device_position 仍为 0 时忽略该标志），经 CallbackInfo::xrun() 交给数据回调。输出路径写死 xrun: false。" data-bad="不对。钉死提交已不再经 error_callback 发 ErrorKind::Xrun（那是 0.18.2 的做法）；输出路径没有过载信号；也不需要独占模式。">
+<p class="q">Windows 上采集过载会怎样报告？</p>
+<button type="button" data-ok="1">回调里面根据不连续标志来报告过载</button>
+<button type="button">错误回调里用旧种类来报告这次过载</button>
+<button type="button">输出路径也会用同样方式来报告过载</button>
+<button type="button">只有改成独占模式之后才会报告过载</button>
+<p class="fb"></p>
+</div>
+
+<nav class="next"><a href="0004-wasapi-shared-and-errors.html">第 4 课：Windows WASAPI 共享模式与常见错误</a><a href="../index.html">课程首页</a><a href="../reference/host-device-stream.html">Host / Device / Stream</a></nav>
+<footer>2026-12-01（Asia/Tokyo）· 依据 cpal 99ec27f 的 examples/record_wav.rs、src/traits.rs、src/timestamp.rs、src/host/wasapi/stream.rs、src/host/wasapi/device.rs、src/lib.rs、src/sample_format.rs、UPGRADING.md，以及 v0.18.2 对照。本课会打开麦克风约 3 秒。未在 Windows 上编译、运行或开麦。不要把 recorded.wav 提交到公开课程仓库或 Pages。</footer>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>
