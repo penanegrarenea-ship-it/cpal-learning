@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 4 课：Windows WASAPI 共享模式与常见错误</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="course">cpal 学习 · 第 4 课 · <a href="../index.html">课程首页</a> · <a href="0003-output-stream-beep.html">第 3 课</a> · <a href="../reference/host-device-stream.html">Host / Device / Stream</a></header>
+<h1>Windows WASAPI 共享模式与常见错误</h1>
+<p class="lede">上一课用回调往扬声器写了音调，并用 <code>stop(timeout)</code> 排空再停。本课停在查询和分类错误：弄清 Windows 默认后端 WASAPI 为什么始终是共享模式、输出与采集在格式转换上的差别、loopback 怎么触发，以及怎样用 <code>err.kind()</code> 处理常见 <code>ErrorKind</code>。不建流，不调用 <code>start</code>，不出声，不打开麦克风，也不做 loopback 采集。</p>
+
+<div class="note">
+<p>下面的练习只查询设备方向并让一次调用安全失败。不要调用 <code>build_output_stream</code>、<code>build_input_stream</code>、<code>start</code>，也不要运行 <code>beep</code>、<code>record_wav</code>、<code>feedback</code>。对输出设备调用 <code>build_input_stream</code> 会走 loopback 采集，本课不做。</p>
+</div>
+
+<h2>共享模式、格式转换和 loopback</h2>
+<p>钉死提交仍是 <a href="https://github.com/RustAudio/cpal/commit/99ec27f29a5c8498d21902970a66dd5233bb1653"><code>99ec27f29a5c8498d21902970a66dd5233bb1653</code></a>。树内版本 0.19.0，尚未发布；crates.io 稳定版仍是 0.18.2。本课用到的 WASAPI 共享模式与 HRESULT 映射两边几乎相同，差别见文末。</p>
+<ul>
+<li>Windows 上 <code>default_host()</code> 就是 WASAPI，无需 feature。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi.rs#L1-L3"><code>src/host/wasapi.rs</code></a> 写明 “Default backend on Windows”。</li>
+<li>建流时 <code>IAudioClient::Initialize</code> 和 <code>IsFormatSupported</code> 都写死 <code>AUDCLNT_SHAREMODE_SHARED</code>。注释说 “We always create voices in shared mode, therefore all samples go through an audio processor to mix them together.” 源码里没有 <code>AUDCLNT_SHAREMODE_EXCLUSIVE</code>，公开 API 也不能切换独占。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L762-L765"><code>device.rs</code> 共享模式注释</a>；输出 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L982-L996"><code>Initialize</code>（共享）</a>；采集同样硬编码共享（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L879-L890"><code>device.rs</code></a>）。</li>
+<li>输出流的 <code>Initialize</code> 还会加上 <code>AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM</code> 和 <code>AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY</code>。注释写明：输出因此可以在 <code>Initialize</code> 时接受并非原生支持的格式；采集不加这些标志，只接受设备原生格式（<code>IsFormatSupported</code> 必须返回 <code>S_OK</code>，也就是 <code>hr.0 == 0</code>；<code>S_FALSE</code> 只对输出的自动转换有用）。列举输出配置时，采样率还会限制在 Media Foundation 重采样器的 8&nbsp;000–384&nbsp;000 Hz。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L666-L669">格式差别注释</a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L203-L205"><code>is_format_supported</code></a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L988-L990">输出标志</a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L1347-L1349">输出采样率上下限</a>。</li>
+<li>把 WASAPI <strong>输出</strong>设备当作输入来调用 <code>build_input_stream</code> 时，实现会给标志加上 <code>AUDCLNT_STREAMFLAGS_LOOPBACK</code>，去抓那条输出正在播放的内容。主机文档也写了这一点。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi.rs#L27-L31"><code>Host</code> 文档</a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L864-L868">采集路径加 loopback</a>。但查询 API 并不把输出设备当成输入：<code>supports_input()</code> 只在 <code>eCapture</code> 为真，<code>default_input_config()</code> 对渲染端点返回 <code>UnsupportedOperation</code>（消息是 <code>Device does not support input</code>），<code>supported_input_configs()</code> 则给出空迭代器。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L96-L102"><code>supports_input</code> / <code>supports_output</code></a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L819-L827"><code>default_input_config</code></a>。本课不要去触发 loopback。</li>
+<li><code>DeviceTrait::supports_duplex()</code> 默认返回 <code>false</code>，WASAPI 的 <code>DeviceTrait</code> 实现没有覆盖它。因此 <code>default_duplex_config()</code> 和默认的 <code>build_duplex_stream_raw</code> 都会得到 <code>UnsupportedOperation</code>（消息是 <code>duplex streams are not supported by this device</code>）。Windows 上回声要自己开两条流（官方 <code>feedback</code> 例子就是这样），不要假设有原生 duplex 回调。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L187-L189"><code>supports_duplex</code> 默认</a>；WASAPI 实现止于 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L83-L162"><code>device.rs</code> L83–L162</a>，其中没有 <code>supports_duplex</code>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L268-L273"><code>default_duplex_config</code></a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L664-L668"><code>build_duplex_stream_raw</code></a>。</li>
+</ul>
+
+<h2><code>Error::kind()</code> 与 WASAPI 映射</h2>
+<p>钉死提交里所有操作都返回同一个 <code>cpal::Error</code>。用 <code>err.kind()</code> 得到 <code>ErrorKind</code>，用 <code>err.message()</code> 读可选说明。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/error.rs#L156-L159"><code>Error::kind</code></a>。<code>ErrorKind</code> 是 <code>#[non_exhaustive]</code>，匹配时要留通配臂。</p>
+<p>WASAPI 把 <code>windows::core::Error</code> 转成 <code>cpal::Error</code> 的映射在 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi.rs#L63-L91"><code>src/host/wasapi.rs</code></a>，只包含下面这些 HRESULT。没写进表里的码（包括若出现 <code>E_ACCESSDENIED</code>）会落到 <code>_ =&gt; ErrorKind::BackendError</code>。源码里<strong>没有</strong>任何 WASAPI HRESULT 映射到 <code>PermissionDenied</code>。这个变体仍然要在自己的程序里处理：它是公开的 <code>ErrorKind</code>，trait 文档也列了，只是 WASAPI 这条转换路径不会产生它。</p>
+<table>
+<thead>
+<tr><th>Windows HRESULT</th><th><code>ErrorKind</code></th></tr>
+</thead>
+<tbody>
+<tr><td><code>AUDCLNT_E_DEVICE_IN_USE</code></td><td><code>DeviceBusy</code></td></tr>
+<tr><td><code>AUDCLNT_E_DEVICE_INVALIDATED</code>、<code>AUDCLNT_E_ENDPOINT_CREATE_FAILED</code></td><td><code>DeviceNotAvailable</code></td></tr>
+<tr><td><code>AUDCLNT_E_UNSUPPORTED_FORMAT</code>、<code>AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED</code>、<code>AUDCLNT_E_BUFFER_SIZE_ERROR</code>、<code>AUDCLNT_E_INVALID_DEVICE_PERIOD</code>、<code>AUDCLNT_E_EXCLUSIVE_MODE_ONLY</code>、<code>AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED</code></td><td><code>UnsupportedConfig</code></td></tr>
+<tr><td><code>AUDCLNT_E_WRONG_ENDPOINT_TYPE</code>、<code>AUDCLNT_E_ALREADY_INITIALIZED</code>、<code>AUDCLNT_E_NOT_INITIALIZED</code>、<code>AUDCLNT_E_NOT_STOPPED</code></td><td><code>UnsupportedOperation</code></td></tr>
+<tr><td><code>AUDCLNT_E_RESOURCES_INVALIDATED</code></td><td><code>StreamInvalidated</code></td></tr>
+<tr><td><code>AUDCLNT_E_SERVICE_NOT_RUNNING</code></td><td><code>HostUnavailable</code></td></tr>
+<tr><td>其余未列出的 HRESULT</td><td><code>BackendError</code></td></tr>
+</tbody>
+</table>
+<p>另外两个常见种类不是从这张 HRESULT 表来的：</p>
+<ul>
+<li><code>DeviceChanged</code>：默认设备被替换时，由 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/stream.rs#L830-L834"><code>default_device_change_error</code></a> 直接构造。有新的默认端点时是 <code>DeviceChanged</code>；没有替补时是 <code>DeviceNotAvailable</code>。按 <code>ErrorKind</code> 文档，这只针对从<strong>默认设备</strong>建出的流，且表示路由已自动跟上、不必立刻重建。</li>
+<li>对采集端点调用 <code>default_output_config()</code>，或在 WASAPI 上调用 <code>default_duplex_config()</code>，会直接得到构造出来的 <code>UnsupportedOperation</code>，不经过上面的 HRESULT 表。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L830-L839"><code>default_output_config</code></a>。</li>
+</ul>
+<p>不要用“乱填一个极高采样率再 <code>build_output_stream</code>”来观察 <code>UnsupportedConfig</code>。输出开了 <code>AUTOCONVERTPCM</code>，<code>Initialize</code> 可能接受非原生格式；<code>validate_stream_config</code> 只拒绝 0 声道、0 采样率或 <code>BufferSize::Fixed(0)</code>，而且给出的是 <code>InvalidInput</code>，不是 <code>UnsupportedConfig</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L887-L902"><code>validate_stream_config</code></a>。本课用查询 API 安全失败，不建流。</p>
+
+<h2>在自己的程序里分类错误</h2>
+<div class="note">
+<p>在你自己的程序目录里做。不要改上一课检出的 cpal 仓库。下面的命令只查询，不会出声，也不会打开麦克风。</p>
+</div>
+<p class="source">PowerShell。一行一条命令。先确认 <code>rustc --version</code> 至少是 1.85（钉死提交与 0.18.2 的 <code>rust-version</code> 都是 1.85）。</p>
+<pre><code>cargo new wasapi-shared-and-errors
+Set-Location wasapi-shared-and-errors</code></pre>
+<p>在 <code>Cargo.toml</code> 的 <code>[dependencies]</code> 下加上钉死提交，不要用 crates.io 的默认最新版来对这课的课文（若用 0.18.2，见文末，示例里的 duplex 调用要删掉）：</p>
+<pre><code>cpal = { git = "https://github.com/RustAudio/cpal", rev = "99ec27f29a5c8498d21902970a66dd5233bb1653" }</code></pre>
+<p>把 <code>src/main.rs</code> 换成：</p>
+<pre><code>use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::{Error, ErrorKind};
+
+fn classify_error(err: &amp;Error) {
+    match err.kind() {
+        ErrorKind::DeviceBusy =&gt; {
+            eprintln!("DeviceBusy: 设备正被占用，稍等再试");
+        }
+        ErrorKind::DeviceChanged =&gt; {
+            eprintln!("DeviceChanged: 默认设备已切换；按文档流仍有效，不必立刻重建");
+        }
+        ErrorKind::PermissionDenied =&gt; {
+            eprintln!("PermissionDenied: 没有权限，先授权再重试");
+        }
+        ErrorKind::UnsupportedConfig =&gt; {
+            eprintln!("UnsupportedConfig: 换用设备支持的采样率、声道或格式");
+        }
+        ErrorKind::DeviceNotAvailable =&gt; {
+            eprintln!("DeviceNotAvailable: 设备不可用，重新枚举后再选");
+        }
+        ErrorKind::UnsupportedOperation =&gt; {
+            eprintln!(
+                "UnsupportedOperation: 该设备或后端不支持这个操作（message: {:?}）",
+                err.message()
+            );
+        }
+        kind =&gt; eprintln!("other ErrorKind::{kind:?}: {err}"),
+    }
+}
+
+fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let host = cpal::default_host();
+
+    // 不调用 build_*_stream，不调用 start()，不打开麦克风。
+    // supports_duplex() 默认 false，WASAPI 未覆盖，
+    // 所以 default_duplex_config() 一定返回 UnsupportedOperation。
+    if let Some(output) = host.default_output_device() {
+        println!("default output: {}", output.description()?);
+        println!("supports_duplex: {}", output.supports_duplex());
+        if let Err(err) = output.default_duplex_config() {
+            classify_error(&amp;err);
+        }
+    } else {
+        eprintln!("no default output device");
+    }
+
+    // 对采集端点调用 default_output_config()：只看 data_flow，
+    // 不激活 IAudioClient，不建流。
+    let mut saw_input = false;
+    for device in host.devices()? {
+        if device.supports_output() {
+            continue;
+        }
+        saw_input = true;
+        println!("input endpoint: {}", device.description()?);
+        match device.default_output_config() {
+            Ok(_) =&gt; eprintln!("unexpected: input endpoint returned an output config"),
+            Err(err) =&gt; classify_error(&amp;err),
+        }
+    }
+    if !saw_input {
+        eprintln!("no capture endpoint to probe (still did not open a microphone)");
+    }
+
+    Ok(())
+}</code></pre>
+<pre><code>cargo run</code></pre>
+<p>需要 <code>HostTrait</code> 和 <code>DeviceTrait</code> 都进作用域。第一次失败来自 <code>default_duplex_config()</code>，消息应是 <code>duplex streams are not supported by this device</code>。若机器上有采集端点，第二次失败来自 <code>default_output_config()</code>，消息应是 <code>Device does not support output</code>。两种都是 <code>ErrorKind::UnsupportedOperation</code>。打印设备名只是读描述，不会打开麦克风。</p>
+
+<h2>本课不做的事</h2>
+<p>不要调用 <code>build_output_stream</code>、<code>build_input_stream</code> 或 <code>start</code>。不要运行 <code>beep</code>、<code>record_wav</code>、<code>feedback</code>。那些会出声、开麦克风，或对输出设备做 loopback 采集。</p>
+<p>若依赖的是已发布的 0.18.2：统一的 <code>Error</code> / <code>err.kind()</code> 已经在，WASAPI 的 HRESULT 映射表与钉死提交相同（对照 <a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/host/wasapi/mod.rs#L57-L85"><code>src/host/wasapi/mod.rs</code></a>；0.18.2 里这个文件叫 <code>mod.rs</code>，钉死提交改成了 <code>src/host/wasapi.rs</code>）。必须改示例：0.18.2 的 <code>DeviceTrait</code> <strong>没有</strong> <code>supports_duplex</code> 和 <code>default_duplex_config</code>，把那一段删掉，只保留对采集端点调用 <code>default_output_config()</code>。另外两个本课范围内的差别：</p>
+<ul>
+<li>0.18.2 的 <code>ErrorKind</code> 仍有 <code>Xrun</code>；钉死的 0.19 已删掉，改由数据回调里的 <code>CallbackInfo::xrun()</code> 报告。<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/error.rs#L77-L78"><code>ErrorKind::Xrun</code></a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/UPGRADING.md#L69-L91"><code>UPGRADING.md</code></a>。</li>
+<li>默认设备被替换时，0.18.2 的 WASAPI <strong>不会</strong>发出 <code>DeviceChanged</code>：注释写 “WASAPI never rebinds the IAudioClient, so report what's actually true instead of DeviceChanged.” 有替补端点时给出 <code>StreamInvalidated</code>，没有替补时仍是 <code>DeviceNotAvailable</code>。<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/host/wasapi/stream.rs#L730-L735"><code>default_device_change_error</code>（0.18.2）</a>。钉死提交把有替补的分支改成了 <code>DeviceChanged</code>。</li>
+</ul>
+
+<h2>小题</h2>
+<div class="quiz" data-ok="对。对输出设备调用 build_input_stream 时，实现会加上 AUDCLNT_STREAMFLAGS_LOOPBACK，去抓扬声器正在播放的内容。查询 API 的 default_input_config 仍会返回 UnsupportedOperation。" data-bad="不对。查询配置会说输出设备不支持输入，但真正建输入流会透明走 loopback；不是改成独占，也不是原生 duplex，也不会仅因方向就拒绝建流。本课不要去调用 build_input_stream。">
+<p class="q">把 WASAPI 输出设备当作输入来建流，会怎样？</p>
+<button type="button" data-ok="1">会透明加上回放采集标志去抓扬声器</button>
+<button type="button">会以独占模式重新初始化该音频设备</button>
+<button type="button">会先把该设备升级成为原生双工回调</button>
+<button type="button">会因为方向错误而直接拒绝这次建流</button>
+<p class="fb"></p>
+</div>
+
+<nav class="next"><a href="0003-output-stream-beep.html">第 3 课：用回调向默认输出写入音调</a><a href="../index.html">课程首页</a><a href="../reference/host-device-stream.html">Host / Device / Stream</a></nav>
+<footer>2026-12-01（Asia/Tokyo）· 依据 cpal 99ec27f 的 src/host/wasapi.rs、src/host/wasapi/device.rs、src/host/wasapi/stream.rs、src/error.rs、src/traits.rs、src/lib.rs，以及 v0.18.2 对照。本课不出声，不开麦克风。未在 Windows 上运行。</footer>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>
