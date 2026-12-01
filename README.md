@@ -6,6 +6,14 @@
 
 本地打开首页：`index.html`。若之后从 `main` 的仓库根目录开通 GitHub Pages，预计地址是 <https://penanegrarenea-ship-it.github.io/cpal-learning/>。本仓库不代为开通 Pages。
 
+## 课程
+
+- `0001-enumerate` — [第 1 课：列出主机、设备和配置](lessons/0001-enumerate.html)
+- `0002-default-output-config` — [第 2 课：默认输出配置](lessons/0002-default-output-config.html)
+- `0003-output-stream-beep` — [第 3 课：用回调向默认输出写入音调](lessons/0003-output-stream-beep.html)
+- `0004-wasapi-shared-and-errors` — [第 4 课：Windows WASAPI 共享模式与常见错误](lessons/0004-wasapi-shared-and-errors.html)
+- `0005-input-stream-record-wav` — [第 5 课：输入流与录音（record_wav）](lessons/0005-input-stream-record-wav.html)
+
 ## 不要放进这个仓库
 
 个人进度、录音、密钥、本机路径都不属于这里。不要提交 `learning-records/`、私人笔记、`.wav`、`.mp3` 或其他录音。上游库的修改请到 RustAudio/cpal，不要把补丁放进本仓。
