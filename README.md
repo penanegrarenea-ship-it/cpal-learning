@@ -13,6 +13,7 @@
 - `0003-output-stream-beep` — [第 3 课：用回调向默认输出写入音调](lessons/0003-output-stream-beep.html)
 - `0004-wasapi-shared-and-errors` — [第 4 课：Windows WASAPI 共享模式与常见错误](lessons/0004-wasapi-shared-and-errors.html)
 - `0005-input-stream-record-wav` — [第 5 课：输入流与录音（record_wav）](lessons/0005-input-stream-record-wav.html)
+- `0006-feedback-and-duplex` — [第 6 课：对比 feedback 两路流与 duplex](lessons/0006-feedback-and-duplex.html)
 
 ## 不要放进这个仓库
 

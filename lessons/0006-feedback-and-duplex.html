@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 6 课：对比 feedback 两路流与 duplex</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="course">cpal 学习 · 第 6 课 · <a href="../index.html">课程首页</a> · <a href="0005-input-stream-record-wav.html">第 5 课</a> · <a href="../reference/host-device-stream.html">Host / Device / Stream</a></header>
+<h1>对比 feedback 两路流与 duplex</h1>
+<p class="lede">上一课建了输入流并录音。本课对比官方 <code>feedback</code>（两路独立流，用无锁环形缓冲对接）和统一的 <code>duplex</code> API。Windows 默认的 WASAPI 上 <code>supports_duplex()</code> 为 <code>false</code>，要用两路流。会打开麦克风，并把采集直接回放到输出，有啸叫风险。代码由你在本机跑，课程环境不会开麦、不会出声，也不会代跑。</p>
+
+<div class="note">
+<p><strong>有啸叫（声学反馈）风险，先戴上耳机，把音量调低，麦克风远离扬声器，再运行。</strong>扬声器若对着麦克风，回放会被再次采集，声音会迅速变响。第一次在 PowerShell 或 Windows Terminal 里运行时，系统可能弹出麦克风授权；请先到 Windows 11 的「设置 → 隐私和安全性 → 麦克风」打开访问并允许桌面应用使用。程序会 <code>start()</code> 两条流，跑约 5 秒，再 <code>stop</code>、<code>drop</code> 后退出。要立刻停，在终端按 <code>Ctrl+C</code>。不要把输出设备拿去 <code>build_input_stream</code>（那是第 4 课的 loopback，录的是扬声器回放）。不要运行官方 <code>examples/feedback.rs</code> 或 <code>examples/duplex.rs</code> 当作本课练习：官方 <code>feedback</code> 会跑 10 秒且只 <code>drop</code>，官方 <code>duplex</code> 在 WASAPI 上会因 <code>supports_duplex()</code> 为假而找不到设备。</p>
+</div>
+
+<h2>为什么 WASAPI 要用两路流</h2>
+<p>钉死提交仍是 <a href="https://github.com/RustAudio/cpal/commit/99ec27f29a5c8498d21902970a66dd5233bb1653"><code>99ec27f29a5c8498d21902970a66dd5233bb1653</code></a>。树内版本 0.19.0，尚未发布；crates.io 稳定版仍是 0.18.2。本课用到的统一 duplex API 只存在于钉死树，见文末。对照的官方例子是 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/examples/feedback.rs"><code>examples/feedback.rs</code></a> 和 <a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/examples/duplex.rs"><code>examples/duplex.rs</code></a>，本课不运行它们；下面的练习是更小的独立程序：不依赖 <code>clap</code> / <code>anyhow</code>，先打印 <code>supports_duplex()</code>，再用两路流加 <code>ringbuf</code> 回放约 5 秒，结束时显式 <code>stop</code> 再 <code>drop</code>。</p>
+<ul>
+<li><code>DeviceTrait::supports_duplex</code> 的默认实现直接返回 <code>false</code>。文档写明：这表示设备能否用<strong>同一个设备级回调</strong>同时做采集和播放，比「设备同时有输入和输出方向」（<code>DeviceDirection::Duplex</code>）更严。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L182-L189"><code>src/traits.rs</code></a>。</li>
+<li>WASAPI 的 <code>DeviceTrait</code> 实现覆盖了 <code>supports_input</code> / <code>supports_output</code>（按 <code>eCapture</code> / <code>eRender</code>），但<strong>没有</strong>覆盖 <code>supports_duplex</code> 或 <code>build_duplex_stream_raw</code>，因此走默认实现。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L83-L107"><code>src/host/wasapi/device.rs</code></a>。同一份默认实现里，<code>default_duplex_config</code> 在 <code>supports_duplex()</code> 为假时返回 <code>ErrorKind::UnsupportedOperation</code>（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L268-L275"><code>default_duplex_config</code></a>）；<code>build_duplex_stream</code> 转发到 <code>build_duplex_stream_raw</code>，后者默认同样返回 <code>UnsupportedOperation</code>（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L643-L669"><code>build_duplex_stream_raw</code></a>）。所以 Windows 默认主机上不要假设能建统一 duplex 流，应走 <code>feedback</code> 这种两路流。</li>
+<li>两路流各有自己的回调和时钟，采集的 <code>&amp;[T]</code> 不能直接写进播放的 <code>&amp;mut [T]</code>。crate 文档要求数据回调里不要分配、加锁、阻塞或做 I/O，应把样本交给无锁环形缓冲（并点名 <code>feedback</code> 使用 <code>ringbuf</code>）。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L102-L107"><code>src/lib.rs</code></a>。官方 <code>feedback</code> 用 <code>ringbuf = "0.4"</code> 的 <code>HeapRb</code>：容量是延迟样本数的两倍，先填入相当于 <code>LATENCY_MS</code>（默认 150）的静音，采集回调 <code>push_slice</code>，播放回调 <code>pop_slice</code>，不够就填 <code>T::EQUILIBRIUM</code> 并打印流落后。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/Cargo.toml#L111"><code>Cargo.toml</code></a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/examples/feedback.rs#L206-L253"><code>feedback.rs</code></a>。<code>StreamConfig</code> 是 <code>Copy</code>，官方把输入配置转成同一份 <code>config</code> 同时交给 <code>build_input_stream</code> 和 <code>build_output_stream</code>，并假定两边采样格式相同、这份配置也能用于输出（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/examples/feedback.rs#L1-L7">文件头说明</a>）。WASAPI 输出有 <code>AUTOCONVERTPCM</code>，这份输入配置常常能被输出接受；若格式不同或建输出流失败，就是这条假设不成立。</li>
+<li>建出来的流是停着的，必须再 <code>start()</code>。官方例子睡 10 秒后直接 <code>drop</code> 两条流，没有 <code>stop</code>。本课示例改为约 5 秒，先对输出 <code>stop(Some(200ms))</code> 排空，再对采集 <code>stop(None)</code>（采集流上 timeout 会被忽略），然后 <code>drop</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L673-L755"><code>StreamTrait::start</code> / <code>stop</code></a>。</li>
+</ul>
+
+<h2>统一 duplex API 在哪些主机上可用</h2>
+<ul>
+<li>钉死树新增了统一入口：<code>supports_duplex()</code>、<code>default_duplex_config()</code>、<code>build_duplex_stream</code> 和 <code>build_duplex_stream_raw</code>。有类型化方法 <code>build_duplex_stream&lt;I, O, D, E&gt;</code>，参数是按值的 <code>DuplexStreamConfig</code>、回调 <code>FnMut(&amp;[I], &amp;mut [O], &amp;DuplexCallbackInfo)</code>、错误回调，以及初始化用的 <code>timeout: Option&lt;Duration&gt;</code>。输入和输出的采样类型 <code>I</code>、<code>O</code> 可以不同；文档写明 cpal 不会补偿两个方向的时钟漂移，也不会在声道之间做混音或重映射。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L568-L641"><code>build_duplex_stream</code></a>。<code>DuplexStreamConfig</code> 含独立的 <code>input_channels</code> / <code>output_channels</code>，以及两边共用的 <code>sample_rate</code> 和 <code>buffer_size</code>；<code>DuplexCallbackInfo</code> 分别提供输入、输出的 <code>CallbackInfo</code>（时间戳可比较，<code>xrun()</code> 彼此独立）。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/duplex.rs#L3-L42"><code>src/duplex.rs</code></a>。</li>
+<li>未发布 changelog 写明，当前覆盖统一 duplex 的是 <strong>ALSA</strong>、<strong>JACK</strong>、<strong>WebAudio</strong> 和 <strong>AudioWorklet</strong>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/CHANGELOG.md#L14-L18"><code>CHANGELOG.md</code></a>。源码里覆盖 <code>supports_duplex</code> 的也正是这四个：ALSA 在设备方向为 <code>DeviceDirection::Duplex</code> 时返回真（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/alsa/device.rs#L71-L73"><code>alsa/device.rs</code></a>）；JACK 同样看 <code>is_duplex()</code>（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/jack/device.rs#L217-L219"><code>jack/device.rs</code></a>）；WebAudio 在 <code>getUserMedia</code> 可用时返回真，由一个 <code>ScriptProcessorNode</code> 的 <code>onaudioprocess</code> 同时处理两个方向（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/webaudio.rs#L277-L280"><code>webaudio.rs</code></a>）；AudioWorklet 同样以 <code>getUserMedia</code> 为准，由一个 <code>AudioWorkletNode</code> 的 <code>process()</code> 处理（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/audioworklet.rs#L290-L293"><code>audioworklet.rs</code></a>）。官方 <code>duplex</code> 先找 <code>supports_duplex()</code> 为真的设备，再用 <code>default_duplex_config()</code> 建一条流，单个回调里把采集样本直接拷到输出，不需要环形缓冲或延迟。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/examples/duplex.rs"><code>examples/duplex.rs</code></a>。</li>
+<li>同一提交里，<strong>WASAPI、PipeWire、PulseAudio、AAudio、ASIO、CoreAudio（macOS / iOS）都没有覆盖</strong> <code>supports_duplex</code> 或 <code>build_duplex_stream_raw</code>，因此默认返回 <code>false</code> / <code>UnsupportedOperation</code>。官方 <code>duplex</code> 例子虽有 <code>--pipewire</code> / <code>--asio</code> 开关，但这两个主机在钉死提交里并不会让 <code>supports_duplex()</code> 变真。例子注释提到可在 macOS 上组合 Aggregate Device、或在 ALSA 的 <code>~/.asoundrc</code> 里做 <code>asym</code> PCM；ALSA 端这会反映到设备方向，CoreAudio 在本提交仍未覆盖 <code>supports_duplex</code>，不要据此假设 macOS 聚合设备会报告 duplex 支持。</li>
+</ul>
+
+<h2>在自己的程序里做一次有时限的回放</h2>
+<div class="note">
+<p>在你自己的程序目录里做。不要改上一课检出的 cpal 仓库。下面的程序<strong>会打开麦克风并把声音回放到输出</strong>。先戴耳机、调低音量，再 <code>cargo run</code>。要立刻停就按 <code>Ctrl+C</code>。</p>
+</div>
+<p class="source">PowerShell。一行一条命令。先确认 <code>rustc --version</code> 至少是 1.85。</p>
+<pre><code>cargo new feedback-demo
+Set-Location feedback-demo</code></pre>
+<p>在 <code>Cargo.toml</code> 的 <code>[dependencies]</code> 下加上钉死提交和 <code>ringbuf</code>（官方例子把 <code>ringbuf = "0.4"</code> 写在 dev-dependencies 里。若用 crates.io 0.18.2，必须改生命周期 API，见文末，不要直接粘这段代码）：</p>
+<pre><code>cpal = { git = "https://github.com/RustAudio/cpal", rev = "99ec27f29a5c8498d21902970a66dd5233bb1653" }
+ringbuf = "0.4"</code></pre>
+<p>把 <code>src/main.rs</code> 换成：</p>
+<pre><code>use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{CallbackInfo, SampleFormat, SizedSample, StreamConfig};
+use ringbuf::{
+    HeapRb,
+    traits::{Consumer, Producer, Split},
+};
+
+const LATENCY_MS: f32 = 150.0;
+const PLAY_SECS: u64 = 5;
+
+fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    eprintln!("WARNING: this program opens the microphone and plays it back.");
+    eprintln!("Wear headphones, lower the volume, and keep the mic away from any speaker.");
+    eprintln!("Acoustic feedback (howling) can be loud. Ctrl+C stops immediately.");
+
+    let host = cpal::default_host();
+    let Some(input_device) = host.default_input_device() else {
+        eprintln!("no default input device");
+        return Ok(());
+    };
+    let Some(output_device) = host.default_output_device() else {
+        eprintln!("no default output device");
+        return Ok(());
+    };
+
+    println!("input id: {}", input_device.id()?);
+    println!("input description: {}", input_device.description()?);
+    println!("input supports_duplex: {}", input_device.supports_duplex());
+    println!("output id: {}", output_device.id()?);
+    println!("output description: {}", output_device.description()?);
+    println!("output supports_duplex: {}", output_device.supports_duplex());
+    if input_device.supports_duplex() || output_device.supports_duplex() {
+        println!("a device reports duplex support; this lesson still uses two streams");
+    } else {
+        println!("neither default device reports duplex support; using two streams and a lock-free ring buffer");
+    }
+
+    let input_supported = input_device.default_input_config()?;
+    let output_supported = output_device.default_output_config()?;
+    let sample_format = input_supported.sample_format();
+    println!("input sample_format: {sample_format}");
+    println!("output sample_format: {}", output_supported.sample_format());
+    if sample_format != output_supported.sample_format() {
+        eprintln!("input and output devices must share a sample format for this example");
+        return Ok(());
+    }
+
+    // Official feedback uses the input StreamConfig for both directions.
+    let config: StreamConfig = input_supported.into();
+    match sample_format {
+        SampleFormat::I8 =&gt; run::&lt;i8&gt;(&amp;input_device, &amp;output_device, config)?,
+        SampleFormat::I16 =&gt; run::&lt;i16&gt;(&amp;input_device, &amp;output_device, config)?,
+        SampleFormat::I32 =&gt; run::&lt;i32&gt;(&amp;input_device, &amp;output_device, config)?,
+        SampleFormat::F32 =&gt; run::&lt;f32&gt;(&amp;input_device, &amp;output_device, config)?,
+        sample_format =&gt; eprintln!("unsupported sample format: {sample_format}"),
+    }
+    Ok(())
+}
+
+fn run&lt;T&gt;(
+    input_device: &amp;cpal::Device,
+    output_device: &amp;cpal::Device,
+    config: StreamConfig,
+) -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt;
+where
+    T: SizedSample + Send + 'static,
+{
+    let latency_frames = (LATENCY_MS / 1_000.0) * config.sample_rate as f32;
+    let latency_samples = latency_frames as usize * config.channels as usize;
+    let ring = HeapRb::&lt;T&gt;::new(latency_samples * 2);
+    let (mut producer, mut consumer) = ring.split();
+
+    // Pre-fill silence equal to the delay so the output callback has samples ready.
+    for _ in 0..latency_samples {
+        producer.try_push(T::EQUILIBRIUM).unwrap();
+    }
+
+    let input_data_fn = move |data: &amp;[T], _: &amp;CallbackInfo| {
+        if producer.push_slice(data) &lt; data.len() {
+            eprintln!("output stream fell behind: try increasing latency");
+        }
+    };
+    let output_data_fn = move |data: &amp;mut [T], _: &amp;CallbackInfo| {
+        let read = consumer.pop_slice(data);
+        if read &lt; data.len() {
+            data[read..].fill(T::EQUILIBRIUM);
+            eprintln!("input stream fell behind: try increasing latency");
+        }
+    };
+    let err_fn = |err: cpal::Error| eprintln!("Stream error: {err}");
+
+    let input_stream = input_device.build_input_stream(config, input_data_fn, err_fn, None)?;
+    let output_stream = output_device.build_output_stream(config, output_data_fn, err_fn, None)?;
+
+    println!("starting both streams with {LATENCY_MS} ms of latency for {PLAY_SECS} seconds");
+    input_stream.start()?;
+    output_stream.start()?;
+    std::thread::sleep(Duration::from_secs(PLAY_SECS));
+    // Output can drain; capture stop ignores timeout.
+    output_stream.stop(Some(Duration::from_millis(200)))?;
+    input_stream.stop(None)?;
+    drop(input_stream);
+    drop(output_stream);
+    println!("stopped");
+    Ok(())
+}
+</code></pre>
+<pre><code>cargo run</code></pre>
+<p>需要把 <code>HostTrait</code>、<code>DeviceTrait</code> 和 <code>StreamTrait</code> 都放进作用域，<code>supports_duplex</code> / <code>start</code> / <code>stop</code> 才找得到。Windows 默认主机上两行 <code>supports_duplex</code> 打印应为 <code>false</code>，程序仍走两路流。本课示例只覆盖 <code>I8</code> / <code>I16</code> / <code>I32</code> / <code>F32</code>（官方 <code>feedback</code> 还覆盖了更多格式）；若本机默认格式不在其中，程序会打印后退出。这段代码按钉死源码核对过，尚未在 Windows 11 上编译、运行或开麦。</p>
+
+<h2>和 crates.io 0.18.2 的差别</h2>
+<ul>
+<li>0.18.2 的 <code>DeviceTrait</code> 只有 <code>supports_input</code> / <code>supports_output</code>，<strong>没有</strong> <code>supports_duplex</code>、<code>default_duplex_config</code>、<code>build_duplex_stream</code> 或 <code>build_duplex_stream_raw</code>。该 tag 也没有 <a href="https://github.com/RustAudio/cpal/blob/v0.18.2/examples/duplex.rs"><code>examples/duplex.rs</code></a>（HTTP 404）。<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/traits.rs#L168-L174"><code>v0.18.2 DeviceTrait</code></a>。从 0.18 升到 0.19 的 <code>UPGRADING.md</code> 没有单独一节讲 duplex，因为它是新增 API，不是对旧方法的改名。</li>
+<li>0.18.2 仍有 <code>examples/feedback.rs</code>，同样用 <code>ringbuf = "0.4"</code> 的 <code>HeapRb</code> 对接两路流，但回调信息类型是 <code>&amp;InputCallbackInfo</code> / <code>&amp;OutputCallbackInfo</code>，启动用 <code>play()</code> 而不是 <code>start()</code>，睡 10 秒后 <code>drop</code>，没有 <code>stop(timeout)</code>。<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/examples/feedback.rs#L222-L254"><code>v0.18.2 feedback.rs</code></a>；<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/traits.rs#L451-L469"><code>v0.18.2 StreamTrait</code></a>。</li>
+<li>因此上面的示例不能原样用在 0.18.2 上：把 <code>start()</code> 改成 <code>play()</code>、删掉 <code>stop</code>、并把回调 info 改成分方向的旧类型后，两路流加 <code>ringbuf</code> 的写法才对得上稳定版。不要在 0.18.2 里调用 <code>supports_duplex</code> 或 <code>build_duplex_stream</code>。</li>
+</ul>
+
+<h2>小题</h2>
+<div class="quiz" data-ok="对。supports_duplex() 默认返回 false，WASAPI 没有覆盖它，也没有覆盖 build_duplex_stream_raw；默认实现返回 ErrorKind::UnsupportedOperation。Windows 默认主机应走两路流加无锁环形缓冲的 feedback 写法。" data-bad="不对。钉死提交里 WASAPI 没有实现统一 duplex API，不会自动退化成两路流；设备同时能采集和播放并不等于 supports_duplex() 为真；也不需要改成独占模式。">
+<p class="q">在钉死提交里，Windows 默认的 WASAPI 设备上调用 <code>build_duplex_stream</code> 会怎样？</p>
+<button type="button" data-ok="1">返回 UnsupportedOperation，应改用两路流加环形缓冲</button>
+<button type="button">会自动退化成两路独立流，效果和 feedback 一样</button>
+<button type="button">只要这块声卡既能录又能放，调用就会成功</button>
+<button type="button">只有改成独占模式之后才会成功</button>
+<p class="fb"></p>
+</div>
+
+<nav class="next"><a href="0005-input-stream-record-wav.html">第 5 课：输入流与录音（record_wav）</a><a href="../index.html">课程首页</a><a href="../reference/host-device-stream.html">Host / Device / Stream</a></nav>
+<footer>2026-12-01（Asia/Tokyo）· 依据 cpal 99ec27f 的 examples/feedback.rs、examples/duplex.rs、src/traits.rs、src/duplex.rs、src/lib.rs、src/host/wasapi/device.rs、src/host/alsa/device.rs、src/host/jack/device.rs、src/host/webaudio.rs、src/host/audioworklet.rs、CHANGELOG.md、Cargo.toml，以及 v0.18.2 对照。本课会打开麦克风并把采集回放到输出，有啸叫风险。未在 Windows 上编译、运行、开麦或播放。</footer>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>
