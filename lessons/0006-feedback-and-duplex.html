@@ -118,7 +118,7 @@ where
 
     // Pre-fill silence equal to the delay so the output callback has samples ready.
     for _ in 0..latency_samples {
-        producer.try_push(T::EQUILIBRIUM).unwrap();
+        assert!(producer.try_push(T::EQUILIBRIUM).is_ok());
     }
 
     let input_data_fn = move |data: &amp;[T], _: &amp;CallbackInfo| {
