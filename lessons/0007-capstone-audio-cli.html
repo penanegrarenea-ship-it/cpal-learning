@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 7 课：综合实战——写出完整的 cpal CLI 小程序</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="course">cpal 学习 · 第 7 课 · <a href="../index.html">课程首页</a> · <a href="0006-feedback-and-duplex.html">第 6 课</a> · <a href="../reference/host-device-stream.html">Host / Device / Stream</a></header>
+<h1>综合实战——写出完整的 cpal CLI 小程序</h1>
+<p class="lede">前 6 课分别练过列主机与设备、读默认与支持配置、用回调播一段音调、以及建输入流。本课把这四项收进一个只依赖 <code>cpal</code> 和标准库的 CLI：<code>list</code>、<code>configs</code>、<code>beep</code>、<code>meter</code>。只有你显式运行 <code>beep</code> 才会出声，只有显式运行 <code>meter</code> 才会打开麦克风；<code>meter</code> 只在回调里更新原子计数，由主线程打印实时峰值，<strong>不写 wav、不保存录音</strong>。代码由你在本机跑，课程环境不会开麦、不会出声，也不会代跑。</p>
+
+<div class="note">
+<p><strong>先分清四个子命令的安全边界，再编译运行。</strong><code>list</code>（默认）和 <code>configs</code> 只查询主机、设备和格式，不建流、不出声、不打开麦克风。<code>beep</code> 会向默认输出播放大约 1 秒的 440&nbsp;Hz 正弦波，幅度 0.15：先把系统音量调低，再运行；程序 <code>start()</code> 后睡 1 秒，再 <code>stop(Some(200ms))</code> 排空退出。若要立刻停，在终端按 <code>Ctrl+C</code>。<code>meter</code> 只会在你显式运行它时打开默认麦克风约 3 秒；请先到 Windows 11 的「设置 → 隐私和安全性 → 麦克风」打开访问并允许桌面应用使用。第一次在 PowerShell 或 Windows Terminal 里运行时，系统可能弹出授权。<strong><code>meter</code> 不写文件，不会生成 <code>recorded.wav</code>，也不要把任何录音提交到公开课程仓库、GitHub Pages 或 Notion。</strong>不要运行官方 <code>examples/enumerate.rs</code>、<code>examples/beep.rs</code> 或 <code>examples/record_wav.rs</code> 当作本课作业。不要把输出设备拿去 <code>build_input_stream</code>（那是第 4 课的 loopback）。</p>
+</div>
+
+<h2>这课要把前 6 课串起来</h2>
+<p>钉死提交仍是 <a href="https://github.com/RustAudio/cpal/commit/99ec27f29a5c8498d21902970a66dd5233bb1653"><code>99ec27f29a5c8498d21902970a66dd5233bb1653</code></a>。树内版本 0.19.0，尚未发布；crates.io 稳定版仍是 0.18.2。本课用到的生命周期和过载报告两边差别很大，见文末。练习是一个独立程序 <code>cpal-cli-demo</code>：不依赖 <code>clap</code> / <code>anyhow</code> / <code>hound</code> / <code>ringbuf</code>，只用 <code>std::env::args()</code> 分发子命令。</p>
+<ul>
+<li><code>list</code> 用 <code>available_hosts</code>、<code>host_from_id</code>、<code>default_host</code> 列出主机；默认主机的名字来自具体类型 <code>Host::id().name()</code>（不在 <code>HostTrait</code> 上）。再对每个主机调用 <code>devices()</code>，打印 <code>id</code>、<code>description</code>、以及 <code>supports_input</code> / <code>supports_output</code> / <code>supports_duplex</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/platform.rs#L808-L842"><code>available_hosts</code> / <code>host_from_id</code></a>；Windows 上 <code>default_host()</code> 构造 WASAPI 主机（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/platform.rs#L958-L980"><code>src/platform.rs</code></a>）；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L63-L100"><code>HostTrait::devices</code> / 默认设备</a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L156-L189"><code>DeviceTrait::id</code> / <code>description</code> / 方向</a>。</li>
+<li><code>configs</code> 读默认输出 / 输入设备的 <code>default_output_config</code>、<code>default_input_config</code>，以及默认输出上最多 5 条 <code>supported_output_configs</code> 范围（<code>sample_format</code>、<code>channels</code>、<code>min_sample_rate</code> / <code>max_sample_rate</code>、<code>buffer_size</code>）。这是格式查询，不建流。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L217-L243"><code>supported_output_configs</code> / 默认配置</a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L488-L709"><code>SupportedStreamConfigRange</code></a>。</li>
+<li><code>beep</code> 用 <code>default_output_config</code> 转成 <code>StreamConfig</code>，按采样格式分发到 <code>T: SizedSample + FromSample&lt;f32&gt;</code>，在输出回调里写入 440&nbsp;Hz、幅度 0.15 的正弦波，再 <code>start()</code>、<code>stop(Some(200ms))</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L449-L459"><code>build_output_stream</code></a>；<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L691-L755"><code>start</code> / <code>stop</code></a>。</li>
+<li><code>meter</code> 只用 <code>default_input_config</code> 建输入流。数据回调里检查 <code>CallbackInfo::xrun()</code>，用 <code>Sample::to_sample::&lt;f32&gt;()</code> 算峰值，写入 <code>AtomicU32</code>（存放 <code>f32</code> 的比特）和 <code>AtomicU64</code>（过载次数）；回调里不加锁、不做 I/O、不写文件。主线程每隔 200&nbsp;ms 打印一次窗口峰值，约 3 秒后 <code>stop(None)</code> 再 <code>drop(stream)</code>。这里给 <code>run_meter</code> 加上 <code>f32: FromSample&lt;T&gt;</code>，否则 <code>to_sample::&lt;f32&gt;()</code> 过不了编译（和第 6 课漏了 <code>Debug</code> 约束是同一类问题）。<code>Sample</code> / <code>FromSample</code> 由 cpal 从 <code>dasp_sample</code> 0.11 再导出（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/sample_format.rs#L30"><code>src/sample_format.rs</code></a>）。失败时可用 <code>Error::kind()</code> 分类（<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/error.rs#L157"><code>src/error.rs</code></a>）。</li>
+</ul>
+
+<h2>在自己的程序里写出四个子命令</h2>
+<p>在 PowerShell 里，找一个你自己的目录，不要改上一课检出的 cpal 仓库。先确认 <code>rustc --version</code> 至少是 1.85（和 cpal 的 MSRV 一致；下面的 <code>edition = "2024"</code> 也要求这一点）：</p>
+<pre><code>cargo new cpal-cli-demo
+Set-Location cpal-cli-demo</code></pre>
+<p>在 <code>Cargo.toml</code> 的 <code>[dependencies]</code> 下加上钉死提交。本课不需要 <code>hound</code> 或 <code>ringbuf</code>。若用 crates.io 0.18.2，必须改生命周期和过载 API，见文末，不要直接粘这段代码：</p>
+<pre><code>cpal = { git = "https://github.com/RustAudio/cpal", rev = "99ec27f29a5c8498d21902970a66dd5233bb1653" }</code></pre>
+<p>把 <code>src/main.rs</code> 换成下面这段。这段已按钉死提交源码核对，并在教学用 Linux 箱上对同一份源码做过 <code>cargo check</code>（只检查能否编译，没有运行，没有打开任何音频设备）。尚未在 Windows 11 上编译、运行、开麦或播放。</p>
+<pre><code>use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{
+    CallbackInfo, FromSample, I24, Sample, SampleFormat, SizedSample, StreamConfig,
+    SupportedStreamConfig,
+};
+
+fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let cmd = std::env::args().nth(1).unwrap_or_else(|| "list".to_string());
+    match cmd.as_str() {
+        "list" =&gt; cmd_list(),
+        "configs" =&gt; cmd_configs(),
+        "beep" =&gt; cmd_beep(),
+        "meter" =&gt; cmd_meter(),
+        other =&gt; {
+            eprintln!("unknown command: {other}");
+            eprintln!("usage: cpal-cli-demo [list|configs|beep|meter]");
+            eprintln!("list (default) and configs are read-only: no playback, no microphone");
+            Ok(())
+        }
+    }
+}
+
+fn cmd_list() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let available = cpal::available_hosts();
+    println!("available hosts: {available:?}");
+
+    let default_host = cpal::default_host();
+    println!("default host: {}", default_host.id().name());
+
+    for host_id in available {
+        let host = match cpal::host_from_id(host_id) {
+            Ok(host) =&gt; host,
+            Err(err) =&gt; {
+                eprintln!(
+                    "host {} unavailable: {err} ({:?})",
+                    host_id.name(),
+                    err.kind()
+                );
+                continue;
+            }
+        };
+        let marker = if host.id() == default_host.id() {
+            " (default)"
+        } else {
+            ""
+        };
+        println!("host: {}{marker}", host.id().name());
+
+        let devices = match host.devices() {
+            Ok(devices) =&gt; devices,
+            Err(err) =&gt; {
+                eprintln!("  devices error: {err} ({:?})", err.kind());
+                continue;
+            }
+        };
+        for device in devices {
+            let id = device
+                .id()
+                .map(|id| id.to_string())
+                .unwrap_or_else(|err| format!("unknown id ({err})"));
+            let description = device
+                .description()
+                .map(|description| description.to_string())
+                .unwrap_or_else(|err| format!("unknown description ({err})"));
+            println!("  id: {id}");
+            println!("  description: {description}");
+            println!(
+                "  supports_input: {}  supports_output: {}  supports_duplex: {}",
+                device.supports_input(),
+                device.supports_output(),
+                device.supports_duplex()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_configs() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let host = cpal::default_host();
+    println!("default host: {}", host.id().name());
+
+    match host.default_output_device() {
+        Some(device) =&gt; {
+            println!("default output id: {}", device.id()?);
+            println!("default output description: {}", device.description()?);
+            match device.default_output_config() {
+                Ok(config) =&gt; print_supported_config("default output config", &amp;config),
+                Err(err) =&gt; eprintln!("default output config: {err} ({:?})", err.kind()),
+            }
+            println!("supported output configs (up to 5):");
+            match device.supported_output_configs() {
+                Ok(ranges) =&gt; {
+                    let mut shown = 0usize;
+                    for range in ranges {
+                        if shown &gt;= 5 {
+                            println!("  ... more omitted");
+                            break;
+                        }
+                        println!(
+                            "  format={} channels={} rate={}..{} buffer={:?}",
+                            range.sample_format(),
+                            range.channels(),
+                            range.min_sample_rate(),
+                            range.max_sample_rate(),
+                            range.buffer_size()
+                        );
+                        shown += 1;
+                    }
+                    if shown == 0 {
+                        println!("  (none)");
+                    }
+                }
+                Err(err) =&gt; eprintln!("supported output configs: {err} ({:?})", err.kind()),
+            }
+        }
+        None =&gt; eprintln!("no default output device"),
+    }
+
+    match host.default_input_device() {
+        Some(device) =&gt; {
+            println!("default input id: {}", device.id()?);
+            println!("default input description: {}", device.description()?);
+            match device.default_input_config() {
+                Ok(config) =&gt; print_supported_config("default input config", &amp;config),
+                Err(err) =&gt; eprintln!("default input config: {err} ({:?})", err.kind()),
+            }
+        }
+        None =&gt; eprintln!("no default input device"),
+    }
+    Ok(())
+}
+
+fn print_supported_config(label: &amp;str, config: &amp;SupportedStreamConfig) {
+    println!(
+        "{label}: channels={} sample_rate={} buffer_size={:?} sample_format={}",
+        config.channels(),
+        config.sample_rate(),
+        config.buffer_size(),
+        config.sample_format()
+    );
+}
+
+fn cmd_beep() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    eprintln!("WARNING: this plays a short 440 Hz tone at amplitude 0.15.");
+    eprintln!("Lower the system volume first. Ctrl+C stops immediately.");
+
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        eprintln!("no default output device");
+        return Ok(());
+    };
+
+    let supported = device.default_output_config()?;
+    println!("id: {}", device.id()?);
+    println!("description: {}", device.description()?);
+    println!("sample_format: {}", supported.sample_format());
+
+    match supported.sample_format() {
+        SampleFormat::I8 =&gt; run_beep::&lt;i8&gt;(&amp;device, supported.into())?,
+        SampleFormat::I16 =&gt; run_beep::&lt;i16&gt;(&amp;device, supported.into())?,
+        SampleFormat::I24 =&gt; run_beep::&lt;I24&gt;(&amp;device, supported.into())?,
+        SampleFormat::I32 =&gt; run_beep::&lt;i32&gt;(&amp;device, supported.into())?,
+        SampleFormat::I64 =&gt; run_beep::&lt;i64&gt;(&amp;device, supported.into())?,
+        SampleFormat::U8 =&gt; run_beep::&lt;u8&gt;(&amp;device, supported.into())?,
+        SampleFormat::U16 =&gt; run_beep::&lt;u16&gt;(&amp;device, supported.into())?,
+        SampleFormat::U32 =&gt; run_beep::&lt;u32&gt;(&amp;device, supported.into())?,
+        SampleFormat::U64 =&gt; run_beep::&lt;u64&gt;(&amp;device, supported.into())?,
+        SampleFormat::F32 =&gt; run_beep::&lt;f32&gt;(&amp;device, supported.into())?,
+        SampleFormat::F64 =&gt; run_beep::&lt;f64&gt;(&amp;device, supported.into())?,
+        sample_format =&gt; eprintln!("unsupported sample format: {sample_format}"),
+    }
+    Ok(())
+}
+
+fn run_beep&lt;T&gt;(device: &amp;cpal::Device, config: StreamConfig) -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt;
+where
+    T: SizedSample + FromSample&lt;f32&gt;,
+{
+    let sample_rate = config.sample_rate as f32;
+    let channels = config.channels as usize;
+
+    let mut sample_clock = 0f32;
+    let mut next_value = move || {
+        sample_clock = (sample_clock + 1.0) % sample_rate;
+        (sample_clock * 440.0 * 2.0 * std::f32::consts::PI / sample_rate).sin() * 0.15
+    };
+
+    let err_fn = |err: cpal::Error| eprintln!("Stream error: {err} ({:?})", err.kind());
+
+    let stream = device.build_output_stream(
+        config,
+        move |data: &amp;mut [T], _: &amp;CallbackInfo| {
+            write_tone(data, channels, &amp;mut next_value);
+        },
+        err_fn,
+        None,
+    )?;
+
+    stream.start()?;
+    std::thread::sleep(Duration::from_millis(1000));
+    stream.stop(Some(Duration::from_millis(200)))?;
+    Ok(())
+}
+
+fn write_tone&lt;T&gt;(output: &amp;mut [T], channels: usize, next_sample: &amp;mut dyn FnMut() -&gt; f32)
+where
+    T: Sample + FromSample&lt;f32&gt;,
+{
+    for frame in output.chunks_mut(channels) {
+        let value: T = T::from_sample(next_sample());
+        for sample in frame.iter_mut() {
+            *sample = value;
+        }
+    }
+}
+
+fn cmd_meter() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    eprintln!("WARNING: meter opens the default microphone for about 3 seconds.");
+    eprintln!("It does not write a wav file or save the recording.");
+    eprintln!("On Windows 11, allow microphone access for desktop apps under");
+    eprintln!("Settings → Privacy &amp; security → Microphone.");
+    eprintln!("Ctrl+C stops immediately.");
+
+    let host = cpal::default_host();
+    let Some(device) = host.default_input_device() else {
+        eprintln!("no default input device");
+        return Ok(());
+    };
+
+    let supported = device.default_input_config()?;
+    println!("id: {}", device.id()?);
+    println!("description: {}", device.description()?);
+    println!("sample_format: {}", supported.sample_format());
+
+    match supported.sample_format() {
+        SampleFormat::I8 =&gt; run_meter::&lt;i8&gt;(&amp;device, supported)?,
+        SampleFormat::I16 =&gt; run_meter::&lt;i16&gt;(&amp;device, supported)?,
+        SampleFormat::I24 =&gt; run_meter::&lt;I24&gt;(&amp;device, supported)?,
+        SampleFormat::I32 =&gt; run_meter::&lt;i32&gt;(&amp;device, supported)?,
+        SampleFormat::I64 =&gt; run_meter::&lt;i64&gt;(&amp;device, supported)?,
+        SampleFormat::U8 =&gt; run_meter::&lt;u8&gt;(&amp;device, supported)?,
+        SampleFormat::U16 =&gt; run_meter::&lt;u16&gt;(&amp;device, supported)?,
+        SampleFormat::U32 =&gt; run_meter::&lt;u32&gt;(&amp;device, supported)?,
+        SampleFormat::U64 =&gt; run_meter::&lt;u64&gt;(&amp;device, supported)?,
+        SampleFormat::F32 =&gt; run_meter::&lt;f32&gt;(&amp;device, supported)?,
+        SampleFormat::F64 =&gt; run_meter::&lt;f64&gt;(&amp;device, supported)?,
+        sample_format =&gt; eprintln!("unsupported sample format: {sample_format}"),
+    }
+    Ok(())
+}
+
+fn run_meter&lt;T&gt;(
+    device: &amp;cpal::Device,
+    supported: SupportedStreamConfig,
+) -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt;
+where
+    T: SizedSample,
+    f32: FromSample&lt;T&gt;,
+{
+    let peak_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+    let xruns = Arc::new(AtomicU64::new(0));
+    let peak_cb = Arc::clone(&amp;peak_bits);
+    let xruns_cb = Arc::clone(&amp;xruns);
+
+    let err_fn = |err: cpal::Error| eprintln!("Stream error: {err} ({:?})", err.kind());
+
+    let stream = device.build_input_stream(
+        supported.into(),
+        move |data: &amp;[T], info: &amp;CallbackInfo| {
+            if info.xrun() {
+                xruns_cb.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut local_peak = 0.0f32;
+            for &amp;sample in data {
+                let magnitude = sample.to_sample::&lt;f32&gt;().abs();
+                if magnitude &gt; local_peak {
+                    local_peak = magnitude;
+                }
+            }
+            store_peak(&amp;peak_cb, local_peak);
+        },
+        err_fn,
+        None,
+    )?;
+
+    println!("metering for 3 seconds (live peak, no wav file)...");
+    stream.start()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() &lt; deadline {
+        std::thread::sleep(Duration::from_millis(200));
+        let peak = f32::from_bits(peak_bits.swap(0.0f32.to_bits(), Ordering::Relaxed));
+        let xrun_count = xruns.load(Ordering::Relaxed);
+        println!("peak={peak:.3}  xruns={xrun_count}");
+    }
+    stream.stop(None)?;
+    drop(stream);
+    let peak = f32::from_bits(peak_bits.load(Ordering::Relaxed));
+    let xrun_count = xruns.load(Ordering::Relaxed);
+    println!("stopped  last_window_peak={peak:.3}  xruns={xrun_count}");
+    Ok(())
+}
+
+fn store_peak(peak_bits: &amp;AtomicU32, value: f32) {
+    let value = value.abs();
+    let mut current = peak_bits.load(Ordering::Relaxed);
+    loop {
+        if value &lt;= f32::from_bits(current) {
+            return;
+        }
+        match peak_bits.compare_exchange_weak(
+            current,
+            value.to_bits(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) =&gt; return,
+            Err(bits) =&gt; current = bits,
+        }
+    }
+}
+</code></pre>
+<p>先跑只读的两个子命令，确认列出的主机和配置说得通，再考虑出声或开麦：</p>
+<pre><code>cargo run -- list
+cargo run -- configs
+cargo run -- beep
+cargo run -- meter</code></pre>
+<p>不带子命令时默认是 <code>list</code>，也就是 <code>cargo run</code> 和 <code>cargo run -- list</code> 一样，不会开麦、不会出声。</p>
+
+<h2>为什么 meter 用原子变量，以及如何停止</h2>
+<ul>
+<li>crate 文档写明：数据回调是实时代码，禁止在里面分配、加锁、阻塞或做 I/O，也禁止从回调再调用 cpal。要把数据送出回调，应使用无锁环形缓冲，或用原子变量共享简单状态。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L102-L107"><code>src/lib.rs</code></a>。第 5 课在输入回调里 <code>try_lock</code> 并写 wav，只是为了尽快看到录音文件；本课的 <code>meter</code> 改回文档推荐的做法：回调只更新 <code>AtomicU32</code> / <code>AtomicU64</code>，打印放在主线程。</li>
+<li>峰值用 <code>AtomicU32</code> 存放 <code>f32::to_bits()</code> 的结果，过载次数用 <code>AtomicU64::fetch_add</code>。主线程每隔 200&nbsp;ms <code>swap</code> 回 0，打印这一窗的峰值；这样看到的是实时峰值，而不是从开始到现在的全局最大值。不要在回调里 <code>println!</code>：那是 I/O，可能让采集来不及取走缓冲，反而触发 <code>xrun</code>。</li>
+<li>输出流的 <code>stop(Some(timeout))</code> 会阻塞最多 <code>timeout</code>，让已经写入设备的缓冲播完再停。采集流上 <code>stop</code> 会立刻停下并忽略 <code>timeout</code>，所以 <code>meter</code> 用 <code>stop(None)</code> 即可，然后 <code>drop(stream)</code> 等回调线程退出。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L742-L755"><code>StreamTrait::stop</code></a>。丢掉流而不先 <code>stop</code>，文档写的是立即停止、不排空；对采集流效果相近，但输出流（<code>beep</code>）应先排空。</li>
+<li>Windows 默认主机仍是 WASAPI，<code>supports_duplex()</code> 默认仍是 <code>false</code>。本课不把采集回放到输出，因此不需要第 6 课的两路流或 <code>ringbuf</code>。</li>
+</ul>
+
+<h2>和 crates.io 0.18.2 的差别</h2>
+<ul>
+<li>0.18.2 的 <code>StreamTrait</code> 主方法是 <code>play()</code> / <code>pause()</code>，没有 <code>start()</code>，也没有 <code>stop(timeout)</code>。要把这段代码改到 0.18.2，<code>beep</code> 和 <code>meter</code> 都得改成 <code>play()</code>，结束时只能 <code>drop</code> 流，不能排空停止。<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/traits.rs#L451-L469">v0.18.2 <code>StreamTrait</code></a>。</li>
+<li>0.18.2 的数据回调 info 是 <code>&amp;InputCallbackInfo</code> / <code>&amp;OutputCallbackInfo</code>，没有 <code>CallbackInfo::xrun()</code>。过载走 <code>error_callback</code> 的 <code>ErrorKind::Xrun</code>。钉死树已经把过载改到数据回调的 <code>xrun()</code> 标志里，并且不再保留 <code>ErrorKind::Xrun</code>。</li>
+<li>0.18.2 已有 <code>DeviceTrait::id</code> / <code>description</code>，以及 <code>supports_input</code> / <code>supports_output</code>，但没有 <code>supports_duplex</code>。<code>list</code> 里打印 duplex 支持的那一列，在 0.18.2 上编不过。</li>
+<li><code>available_hosts</code>、<code>host_from_id</code>、<code>default_host</code>、<code>FromSample</code> / <code>Sample::to_sample</code> 在 0.18.2 里同样可用；<code>list</code> 和 <code>configs</code> 的只读部分改动较小。不要把钉死树的 <code>start</code> / <code>stop</code> / <code>CallbackInfo</code> 代码直接贴到 0.18.2 工程里。</li>
+</ul>
+
+<h2>小题</h2>
+<div class="quiz" data-ok="对。crate 文档禁止在数据回调里加锁或做 I/O，应用原子变量或无锁环形缓冲把简单状态交给主线程再打印。meter 不写 wav。" data-bad="不对。回调里加锁写盘或直接打印都违反实时回调约束，也更容易造成过载；原子变量不要求独占模式。">
+<p class="q"><code>meter</code> 的输入回调里，为什么用 <code>AtomicU32</code> / <code>AtomicU64</code>，而不是 <code>Mutex</code> 或直接打印？</p>
+<button type="button" data-ok="1">原子计数无锁共享，主线程负责打印峰值</button>
+<button type="button">回调里加锁写盘，才能保证峰值准确</button>
+<button type="button">回调里直接打印，才能看到实时峰值</button>
+<button type="button">只有独占模式里，才允许使用原子计数</button>
+<p class="fb"></p>
+</div>
+
+<nav class="next"><a href="0006-feedback-and-duplex.html">第 6 课：对比 feedback 两路流与 duplex</a><a href="../index.html">课程首页</a><a href="../reference/host-device-stream.html">Host / Device / Stream</a></nav>
+<footer>2026-12-02（Asia/Tokyo）· 依据 cpal 99ec27f 的 src/platform.rs、src/traits.rs、src/lib.rs、src/sample_format.rs、src/error.rs、examples/enumerate.rs、examples/beep.rs，以及 v0.18.2 对照。list / configs 只查询；beep 会出声；meter 会打开麦克风约 3 秒，但不写 wav。已在教学用 Linux 箱上对同一份 src/main.rs 做 cargo check，未运行、未打开音频设备。未在 Windows 上编译、运行、开麦或播放。</footer>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

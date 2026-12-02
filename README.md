@@ -14,6 +14,7 @@
 - `0004-wasapi-shared-and-errors` — [第 4 课：Windows WASAPI 共享模式与常见错误](lessons/0004-wasapi-shared-and-errors.html)
 - `0005-input-stream-record-wav` — [第 5 课：输入流与录音（record_wav）](lessons/0005-input-stream-record-wav.html)
 - `0006-feedback-and-duplex` — [第 6 课：对比 feedback 两路流与 duplex](lessons/0006-feedback-and-duplex.html)
+- `0007-capstone-audio-cli` — [第 7 课：综合实战——写出完整的 cpal CLI 小程序](lessons/0007-capstone-audio-cli.html)
 
 ## 不要放进这个仓库
 
