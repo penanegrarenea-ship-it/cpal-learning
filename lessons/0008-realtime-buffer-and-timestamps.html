@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 8 课：实时回调、BufferSize 与时间戳</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="course">cpal 学习 · 第 8 课 · <a href="../index.html">课程首页</a> · <a href="0007-capstone-audio-cli.html">第 7 课</a> · <a href="../reference/host-device-stream.html">Host / Device / Stream</a></header>
+<h1>实时回调、BufferSize 与时间戳</h1>
+<p class="lede">第 7 课已经用原子变量在输入回调里报峰值。本课把同样的实时约束用到输出流，弄清 <code>BufferSize</code> / <code>SupportedBufferSize</code>、<code>CallbackInfo::timestamp()</code> 返回的 <code>StreamTimestamp</code>，以及 WASAPI 共享模式里 <code>BufferSize::Fixed</code> 实际改的是什么。练习是一个只依赖 <code>cpal</code> 和标准库的 CLI：<code>inspect</code>（默认，只查询）和 <code>probe</code>（显式调用才会出声）。代码由你在本机跑，课程环境不会开麦、不会出声，也不会代跑。</p>
+
+<div class="note">
+<p><strong>先分清两个子命令的安全边界，再编译运行。</strong><code>inspect</code> 是默认子命令，只查询默认输出设备的 <code>SupportedBufferSize</code> 和默认配置，不建流、不出声、不打开麦克风。<code>probe</code> 只会在你显式运行它时，向默认输出播放大约 1.5 秒的 440&nbsp;Hz 正弦波，幅度 0.10：先把系统音量调低，再运行；程序 <code>start()</code> 后睡 1.5 秒，再 <code>stop(Some(200ms))</code> 排空退出。若要立刻停，在终端按 <code>Ctrl+C</code>。可选的 <code>--fixed &lt;frames&gt;</code> 只对 <code>probe</code> 有效，用来试验 <code>BufferSize::Fixed</code>。本课不打开麦克风，也不写 wav。不要运行官方 <code>examples/beep.rs</code> 当作本课作业（官方例子幅度更大，并依赖 <code>clap</code> / <code>anyhow</code>）。</p>
+</div>
+
+<h2>BufferSize 请求的是回调大小，平台不必照单全收</h2>
+<p>钉死提交仍是 <a href="https://github.com/RustAudio/cpal/commit/99ec27f29a5c8498d21902970a66dd5233bb1653"><code>99ec27f29a5c8498d21902970a66dd5233bb1653</code></a>。树内版本 0.19.0，尚未发布；crates.io 稳定版仍是 0.18.2。时间戳类型两边差别很大，见文末。</p>
+<ul>
+<li><code>StreamConfig::buffer_size</code> 的类型是 <code>BufferSize</code>：<code>Default</code>（也是 <code>Default</code> trait 的默认值）或 <code>Fixed(FrameCount)</code>，其中 <code>FrameCount</code> 是 <code>u32</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L343-L406"><code>src/lib.rs</code> <code>BufferSize</code></a> 写明：<code>Fixed(x)</code> 只是<strong>请求</strong>回调大约收到 <code>x</code> 帧，主机可能按硬件取整，实际大小可大于或小于请求，甚至在多次回调之间变化。文档还提醒：<code>Default</code> 不一定是设备出厂默认，而可能是主机当前已经在用的大小，有时会偏大、延迟偏高。</li>
+<li>查询侧是 <code>SupportedBufferSize</code>：<code>Range { min, max }</code> 或 <code>Unknown</code>（平台在建流前给不出缓冲范围时的默认值）。它出现在 <code>SupportedStreamConfig::buffer_size()</code> 和 <code>SupportedStreamConfigRange::buffer_size()</code> 上。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L472-L483"><code>SupportedBufferSize</code></a>。</li>
+<li><code>SupportedStreamConfig::config()</code> 以及 <code>From&lt;SupportedStreamConfig&gt; for StreamConfig</code> 会把 <code>buffer_size</code> 写成 <code>BufferSize::Default</code>，即使查询结果是 <code>Range</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L575-L581"><code>config()</code></a>。要用 <code>Fixed</code>，必须在得到 <code>StreamConfig</code> 之后自己赋值。crate 还会拒绝 <code>Fixed(0)</code>，返回 <code>ErrorKind::InvalidInput</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L887-L906"><code>validate_stream_config</code></a>。</li>
+<li>从一个速率范围选出具体配置，用 <code>SupportedStreamConfigRange::try_with_sample_rate</code>（超出范围返回 <code>None</code>）或 <code>with_max_sample_rate</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L725-L751"><code>try_with_sample_rate</code> / <code>with_max_sample_rate</code></a>。本课 <code>inspect</code> 会对每条支持范围演示这两个方法。</li>
+</ul>
+
+<h2>WASAPI 共享模式：Fixed 改的是环形缓冲延迟，不是回调周期</h2>
+<p>Windows 默认主机仍是 WASAPI，而且始终用共享模式（<code>AUDCLNT_SHAREMODE_SHARED</code>），带 <code>AUDCLNT_STREAMFLAGS_EVENTCALLBACK</code>；输出还会加上 <code>AUTOCONVERTPCM</code> 和 <code>SRC_DEFAULT_QUALITY</code>。钉死提交里的 WASAPI 主机<strong>没有</strong>调用 <code>IAudioClient3</code>，也没有 <code>GetSharedModeEnginePeriod</code> 或 <code>InitializeSharedAudioStream</code>。</p>
+<ul>
+<li>查范围时，先尝试 <code>IAudioClient2::GetBufferSizeLimits</code>。注释写明：这个接口只用于 Windows 8 引入的硬件卸载音频；软件栈会返回 <code>AUDCLNT_E_OFFLOAD_MODE_ONLY</code>，于是先记成 <code>SupportedBufferSize::Unknown</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L257-L288"><code>format_from_waveformatex_ptr</code></a>。</li>
+<li>随后 <code>default_format</code> 和 <code>supported_formats</code> 会在 <code>Unknown</code> 时，用 <code>GetDevicePeriod</code> 的默认周期折成帧数，改写成 <code>Range { min: frames, max: frames }</code>。也就是说，常见软件栈上报的不是一段可任意选取的宽区间，而是「一个周期」折成的退化范围。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L790-L801"><code>default_format</code></a>、<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L696-L709"><code>supported_formats</code></a>。</li>
+<li>建流时，<code>buffer_size_to_duration</code> 把 <code>BufferSize::Default</code> 变成 <code>0</code>（交给 WASAPI 使用默认缓冲时长），把 <code>Fixed(frames)</code> 四舍五入成 100 纳秒单位（hns）传给 <code>IAudioClient::Initialize</code> 的 <code>hnsBufferDuration</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L1452-L1461"><code>buffer_size_to_duration</code></a>。输入、输出两条建流路径都有同一句注释：共享模式下不再做范围校验，<code>Initialize</code> 接受任意正时长；<strong>回调周期始终是 <code>GetDevicePeriod()</code>，请求值只影响环形缓冲延迟</strong>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/device.rs#L968-L996">输出建流</a>。因此 <code>StreamTrait::buffer_size()</code> 在 WASAPI 上返回的是这个周期（<code>period_frames</code>），不一定等于你请求的 <code>Fixed</code> 值。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/stream.rs#L569-L571"><code>buffer_size()</code></a>。</li>
+</ul>
+
+<h2>StreamTimestamp：字段是 callback 和 device</h2>
+<p>数据回调的第二个参数是 <code>&amp;CallbackInfo</code>。用 <code>timestamp()</code> 取出 <code>StreamTimestamp</code>，用 <code>xrun()</code> 看这一拍是否报告过载。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/timestamp.rs#L43-L69"><code>StreamTimestamp</code> / <code>CallbackInfo</code></a>、<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/timestamp.rs#L241-L254"><code>timestamp()</code> / <code>xrun()</code></a>。</p>
+<ul>
+<li><code>StreamTimestamp</code> 有两个公开字段，都是 <code>StreamInstant</code>：<code>callback</code> 是数据回调被调用的时刻；<code>device</code> 在输入流上是样本被采集的时刻，在输出流上是样本预计送达设备（被 DAC 播放）的时刻。钉死树已经把 0.18.2 里的 <code>capture</code> / <code>playback</code> 合并并改名为 <code>device</code>，代码里不要写 <code>timestamp.playback</code>。</li>
+<li>计算两者间隔用 <code>StreamInstant::duration_since</code>：签名是 <code>fn duration_since(&amp;self, earlier: StreamInstant) -&gt; Duration</code>，<strong>第二个参数按值传递</strong>，不是引用。它是饱和运算：若 <code>earlier</code> 更晚，结果是 <code>Duration::ZERO</code>。还有不饱和的 <code>checked_duration_since</code> 返回 <code>Option</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/timestamp.rs#L75-L97"><code>duration_since</code></a>。输出流上应写 <code>timestamp.device.duration_since(timestamp.callback)</code>，这就是本课 <code>probe</code> 记录的回调到播放延迟。</li>
+<li>WASAPI 用 <code>QueryPerformanceCounter</code> / QPC 位置当时钟。输出路径把已提交但尚未被设备消耗的样本，再加上 <code>GetStreamLatency()</code>，加到 <code>callback</code> 上，得到 <code>device</code>（局部变量在源码里叫 <code>playback</code>，写入字段时仍是 <code>device</code>）。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/stream.rs#L1085-L1114"><code>output_timestamp</code></a>。另外，WASAPI 输出路径在调用用户回调时把 <code>xrun</code> 固定写成 <code>false</code>，注释是「WASAPI exposes no render-side xrun signal」。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/host/wasapi/stream.rs#L1012-L1018"><code>process_output</code></a>。所以在 Windows 默认输出上，<code>probe</code> 的 <code>xruns</code> 通常会一直是 0；这不是计数坏了。</li>
+</ul>
+
+<h2>在自己的程序里做 inspect 和 probe</h2>
+<p>在 PowerShell 里，找一个你自己的目录，不要改上一课检出的 cpal 仓库。先确认 <code>rustc --version</code> 至少是 1.85（和 cpal 的 MSRV 一致；下面的 <code>edition = "2024"</code> 也要求这一点）：</p>
+<pre><code>cargo new rt-timing-demo
+Set-Location rt-timing-demo</code></pre>
+<p>在 <code>Cargo.toml</code> 的 <code>[dependencies]</code> 下加上钉死提交。本课不需要 <code>hound</code> 或 <code>ringbuf</code>。若用 crates.io 0.18.2，必须改生命周期和时间戳 API，见文末，不要直接粘这段代码：</p>
+<pre><code>cpal = { git = "https://github.com/RustAudio/cpal", rev = "99ec27f29a5c8498d21902970a66dd5233bb1653" }</code></pre>
+<p>把 <code>src/main.rs</code> 换成下面这段。这段已按钉死提交源码核对，并在教学用 Linux 箱上对同一份源码做过 <code>cargo check</code>（只检查能否编译，没有运行，没有打开任何音频设备）。尚未在 Windows 11 上编译、运行或播放。</p>
+<pre><code>use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{
+    BufferSize, CallbackInfo, FromSample, I24, SampleFormat, SizedSample, StreamConfig,
+    SupportedBufferSize, U24,
+};
+
+const TONE_HZ: f32 = 440.0;
+const AMPLITUDE: f32 = 0.10;
+const PLAY_MS: u64 = 1500;
+
+enum Command {
+    Inspect,
+    Probe { buffer_size: BufferSize },
+}
+
+fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    match parse_args()? {
+        Command::Inspect =&gt; cmd_inspect(),
+        Command::Probe { buffer_size } =&gt; cmd_probe(buffer_size),
+    }
+}
+
+fn print_usage() {
+    eprintln!(&quot;usage: rt-timing-demo [inspect|probe] [--fixed &lt;frames&gt;]&quot;);
+    eprintln!(&quot;inspect (default) is read-only: no playback, no microphone&quot;);
+    eprintln!(&quot;probe plays a quiet {TONE_HZ} Hz tone at amplitude {AMPLITUDE} for about {PLAY_MS} ms&quot;);
+    eprintln!(&quot;--fixed &lt;frames&gt; is only valid with probe, and sets BufferSize::Fixed&quot;);
+}
+
+fn parse_args() -&gt; Result&lt;Command, Box&lt;dyn std::error::Error&gt;&gt; {
+    let mut args = std::env::args().skip(1).peekable();
+    let cmd = args.next().unwrap_or_else(|| &quot;inspect&quot;.to_string());
+    match cmd.as_str() {
+        &quot;inspect&quot; =&gt; {
+            if args.peek().is_some() {
+                print_usage();
+                return Err(&quot;inspect takes no flags&quot;.into());
+            }
+            Ok(Command::Inspect)
+        }
+        &quot;probe&quot; =&gt; {
+            let mut buffer_size = BufferSize::Default;
+            while let Some(flag) = args.next() {
+                if flag != &quot;--fixed&quot; {
+                    print_usage();
+                    return Err(format!(&quot;unknown probe flag: {flag}&quot;).into());
+                }
+                let Some(raw) = args.next() else {
+                    print_usage();
+                    return Err(&quot;probe --fixed requires a frame count&quot;.into());
+                };
+                let frames: cpal::FrameCount = raw.parse()?;
+                if frames == 0 {
+                    return Err(&quot;BufferSize::Fixed(0) is rejected as InvalidInput&quot;.into());
+                }
+                buffer_size = BufferSize::Fixed(frames);
+            }
+            Ok(Command::Probe { buffer_size })
+        }
+        other =&gt; {
+            print_usage();
+            Err(format!(&quot;unknown command: {other}&quot;).into())
+        }
+    }
+}
+
+fn print_buffer_size(label: &amp;str, size: &amp;SupportedBufferSize) {
+    match size {
+        SupportedBufferSize::Range { min, max } =&gt; {
+            println!(&quot;{label}: Range {{ min: {min}, max: {max} }}&quot;);
+        }
+        SupportedBufferSize::Unknown =&gt; {
+            println!(&quot;{label}: Unknown&quot;);
+        }
+    }
+}
+
+fn cmd_inspect() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let host = cpal::default_host();
+    println!(&quot;default host: {}&quot;, host.id().name());
+
+    let Some(device) = host.default_output_device() else {
+        eprintln!(&quot;no default output device&quot;);
+        return Ok(());
+    };
+    println!(&quot;default output id: {}&quot;, device.id()?);
+    println!(&quot;default output description: {}&quot;, device.description()?);
+
+    let default_config = device.default_output_config()?;
+    println!(
+        &quot;default config: sample_format={}  channels={}  sample_rate={}&quot;,
+        default_config.sample_format(),
+        default_config.channels(),
+        default_config.sample_rate()
+    );
+    print_buffer_size(
+        &quot;default config.buffer_size()&quot;,
+        default_config.buffer_size(),
+    );
+    // config() / Into&lt;StreamConfig&gt; always writes BufferSize::Default, even when
+    // the supported config reported a Range or Unknown.
+    println!(
+        &quot;default config.config().buffer_size: {:?}&quot;,
+        default_config.config().buffer_size
+    );
+
+    println!(&quot;supported output configs:&quot;);
+    for range in device.supported_output_configs()? {
+        println!(
+            &quot;  sample_format={}  channels={}  rates={}..={}&quot;,
+            range.sample_format(),
+            range.channels(),
+            range.min_sample_rate(),
+            range.max_sample_rate()
+        );
+        print_buffer_size(&quot;    buffer_size&quot;, range.buffer_size());
+        match range.try_with_sample_rate(48_000) {
+            Some(config) =&gt; println!(
+                &quot;    try_with_sample_rate(48000): sample_rate={}&quot;,
+                config.sample_rate()
+            ),
+            None =&gt; println!(&quot;    try_with_sample_rate(48000): None&quot;),
+        }
+        let at_max = range.with_max_sample_rate();
+        println!(
+            &quot;    with_max_sample_rate: sample_rate={}&quot;,
+            at_max.sample_rate()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_probe(buffer_size: BufferSize) -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    eprintln!(&quot;WARNING: probe opens the default output device and plays a tone.&quot;);
+    eprintln!(&quot;It writes a quiet {TONE_HZ} Hz sine wave at amplitude {AMPLITUDE} for about {PLAY_MS} ms.&quot;);
+    eprintln!(&quot;Lower the system volume first. Ctrl+C stops immediately.&quot;);
+    eprintln!(&quot;requested buffer_size: {buffer_size:?}&quot;);
+
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        eprintln!(&quot;no default output device&quot;);
+        return Ok(());
+    };
+
+    let supported = device.default_output_config()?;
+    println!(&quot;id: {}&quot;, device.id()?);
+    println!(&quot;description: {}&quot;, device.description()?);
+    println!(&quot;sample_format: {}&quot;, supported.sample_format());
+    print_buffer_size(&quot;supported buffer_size&quot;, supported.buffer_size());
+
+    let mut config: StreamConfig = supported.config();
+    config.buffer_size = buffer_size;
+    println!(&quot;stream config buffer_size: {:?}&quot;, config.buffer_size);
+
+    match supported.sample_format() {
+        SampleFormat::I8 =&gt; run_probe::&lt;i8&gt;(&amp;device, config)?,
+        SampleFormat::I16 =&gt; run_probe::&lt;i16&gt;(&amp;device, config)?,
+        SampleFormat::I24 =&gt; run_probe::&lt;I24&gt;(&amp;device, config)?,
+        SampleFormat::I32 =&gt; run_probe::&lt;i32&gt;(&amp;device, config)?,
+        SampleFormat::I64 =&gt; run_probe::&lt;i64&gt;(&amp;device, config)?,
+        SampleFormat::U8 =&gt; run_probe::&lt;u8&gt;(&amp;device, config)?,
+        SampleFormat::U16 =&gt; run_probe::&lt;u16&gt;(&amp;device, config)?,
+        SampleFormat::U24 =&gt; run_probe::&lt;U24&gt;(&amp;device, config)?,
+        SampleFormat::U32 =&gt; run_probe::&lt;u32&gt;(&amp;device, config)?,
+        SampleFormat::U64 =&gt; run_probe::&lt;u64&gt;(&amp;device, config)?,
+        SampleFormat::F32 =&gt; run_probe::&lt;f32&gt;(&amp;device, config)?,
+        SampleFormat::F64 =&gt; run_probe::&lt;f64&gt;(&amp;device, config)?,
+        sample_format =&gt; eprintln!(&quot;unsupported sample format: {sample_format}&quot;),
+    }
+    Ok(())
+}
+
+fn run_probe&lt;T&gt;(
+    device: &amp;cpal::Device,
+    config: StreamConfig,
+) -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt;
+where
+    T: SizedSample + FromSample&lt;f32&gt;,
+{
+    let channels = config.channels as usize;
+    let sample_rate = config.sample_rate;
+    let mut sample_clock = 0u64;
+
+    let callbacks = Arc::new(AtomicU64::new(0));
+    let xruns = Arc::new(AtomicU64::new(0));
+    let min_latency_ns = Arc::new(AtomicU64::new(u64::MAX));
+    let max_latency_ns = Arc::new(AtomicU64::new(0));
+    let callbacks_cb = Arc::clone(&amp;callbacks);
+    let xruns_cb = Arc::clone(&amp;xruns);
+    let min_cb = Arc::clone(&amp;min_latency_ns);
+    let max_cb = Arc::clone(&amp;max_latency_ns);
+
+    let err_fn = |err: cpal::Error| eprintln!(&quot;Stream error: {err} ({:?})&quot;, err.kind());
+
+    let stream = device.build_output_stream(
+        config,
+        move |data: &amp;mut [T], info: &amp;CallbackInfo| {
+            // Real-time callback: atomics only. No allocation, no locks, no println!.
+            if info.xrun() {
+                xruns_cb.fetch_add(1, Ordering::Relaxed);
+            }
+            let timestamp = info.timestamp();
+            // StreamTimestamp fields are `callback` and `device` (not playback/capture).
+            // duration_since takes StreamInstant by value and saturates at Duration::ZERO.
+            let latency = timestamp
+                .device
+                .duration_since(timestamp.callback);
+            let nanos = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX);
+            min_cb.fetch_min(nanos, Ordering::Relaxed);
+            max_cb.fetch_max(nanos, Ordering::Relaxed);
+            callbacks_cb.fetch_add(1, Ordering::Relaxed);
+
+            write_tone::&lt;T&gt;(data, channels, sample_rate, &amp;mut sample_clock);
+        },
+        err_fn,
+        None,
+    )?;
+
+    // Available immediately after stream creation; on WASAPI this is the callback
+    // period from GetDevicePeriod(), not necessarily the Fixed request.
+    match stream.buffer_size() {
+        Ok(frames) =&gt; println!(&quot;stream.buffer_size(): {frames} frames&quot;),
+        Err(err) =&gt; eprintln!(&quot;stream.buffer_size() error: {err} ({:?})&quot;, err.kind()),
+    }
+
+    println!(&quot;starting output for {PLAY_MS} ms...&quot;);
+    stream.start()?;
+    std::thread::sleep(Duration::from_millis(PLAY_MS));
+    stream.stop(Some(Duration::from_millis(200)))?;
+    drop(stream);
+
+    let count = callbacks.load(Ordering::Relaxed);
+    let xrun_count = xruns.load(Ordering::Relaxed);
+    let min_ns = min_latency_ns.load(Ordering::Relaxed);
+    let max_ns = max_latency_ns.load(Ordering::Relaxed);
+    println!(&quot;stopped&quot;);
+    println!(&quot;callbacks={count}  xruns={xrun_count}&quot;);
+    if count == 0 {
+        println!(&quot;no callbacks recorded; cannot report latency&quot;);
+    } else {
+        println!(
+            &quot;callback-to-device latency: min={:.3} ms  max={:.3} ms&quot;,
+            min_ns as f64 / 1_000_000.0,
+            max_ns as f64 / 1_000_000.0
+        );
+        println!(&quot;latency is timestamp.device.duration_since(timestamp.callback)&quot;);
+    }
+    Ok(())
+}
+
+fn write_tone&lt;T&gt;(data: &amp;mut [T], channels: usize, sample_rate: cpal::SampleRate, clock: &amp;mut u64)
+where
+    T: SizedSample + FromSample&lt;f32&gt;,
+{
+    for frame in data.chunks_mut(channels) {
+        *clock += 1;
+        let t = *clock as f32 / sample_rate as f32;
+        let value = (t * TONE_HZ * 2.0 * std::f32::consts::PI).sin() * AMPLITUDE;
+        let sample = T::from_sample(value);
+        for slot in frame.iter_mut() {
+            *slot = sample;
+        }
+    }
+}
+</code></pre>
+<pre><code>cargo run -- inspect
+cargo run -- probe
+cargo run -- probe --fixed 256</code></pre>
+<p>不带子命令时默认是 <code>inspect</code>，也就是 <code>cargo run</code> 和 <code>cargo run -- inspect</code> 一样，不会开麦、不会出声。只有你显式写出 <code>probe</code> 才会播那段很轻的音调。</p>
+
+<h2>回调里只能用原子变量，停流时先排空</h2>
+<ul>
+<li>crate 文档写明：数据回调是实时代码，禁止在里面分配、加锁、阻塞或做 I/O，也禁止从回调再调用 cpal。要把数据送出回调，应使用无锁环形缓冲，或用原子变量共享简单状态。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/lib.rs#L102-L107"><code>src/lib.rs</code></a>。<code>probe</code> 只在回调里更新四个 <code>AtomicU64</code>（回调次数、过载次数、延迟最小 / 最大值），正弦波也在回调里当场算，不分配；打印和汇总全部放在 <code>stop</code> 之后的主线程。</li>
+<li>输出流用 <code>stop(Some(200ms))</code> 先排空再停，然后 <code>drop(stream)</code> 等工作线程退出，再读原子变量做汇总。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L742-L755"><code>StreamTrait::stop</code></a>。本课没有输入流。</li>
+<li>建流后立刻调用 <code>stream.buffer_size()</code> 是合法的：文档说这个值在流创建后立即可用。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/src/traits.rs#L757-L779"><code>StreamTrait::buffer_size</code></a>。把它和你请求的 <code>Fixed</code> 对照，最能看出 WASAPI 共享模式「请求不等于回调周期」。</li>
+</ul>
+
+<h2>和 crates.io 0.18.2 的差别</h2>
+<ul>
+<li>0.18.2 的数据回调 info 是 <code>&amp;InputCallbackInfo</code> / <code>&amp;OutputCallbackInfo</code>，时间戳也拆成 <code>InputStreamTimestamp</code>（字段 <code>callback</code>、<code>capture</code>）和 <code>OutputStreamTimestamp</code>（字段 <code>callback</code>、<code>playback</code>）。钉死树把它们合并成统一的 <code>CallbackInfo</code> 与 <code>StreamTimestamp</code>，并把 <code>capture</code> / <code>playback</code> 改名为 <code>device</code>。<a href="https://github.com/RustAudio/cpal/blob/99ec27f29a5c8498d21902970a66dd5233bb1653/CHANGELOG.md#L29-L30">CHANGELOG Unreleased</a>、<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/timestamp.rs#L43-L75">v0.18.2 时间戳类型</a>。若把本课代码改到 0.18.2，输出回调应写 <code>info.timestamp().playback.duration_since(info.timestamp().callback)</code>，并且没有 <code>CallbackInfo::xrun()</code>。</li>
+<li>0.18.2 的 <code>StreamTrait</code> 主方法是 <code>play()</code> / <code>pause()</code>，没有 <code>start()</code>，也没有 <code>stop(timeout)</code>。要把这段代码改到 0.18.2，<code>probe</code> 得改成 <code>play()</code>，结束时只能 <code>drop</code> 流，不能排空停止。<a href="https://github.com/RustAudio/cpal/blob/v0.18.2/src/traits.rs#L451-L469">v0.18.2 <code>StreamTrait</code></a>。</li>
+<li><code>BufferSize</code> / <code>SupportedBufferSize</code> / <code>try_with_sample_rate</code> / <code>with_max_sample_rate</code> 以及 <code>config()</code> 总是写出 <code>BufferSize::Default</code>，在 0.18.2 里同样存在。<code>inspect</code> 的只读部分改动较小。不要把钉死树的 <code>start</code> / <code>stop</code> / <code>CallbackInfo</code> / <code>timestamp.device</code> 代码直接贴到 0.18.2 工程里。</li>
+</ul>
+
+<h2>小题</h2>
+<div class="quiz" data-ok="对。钉死提交的 WASAPI 共享模式把 Fixed 折成 hnsBufferDuration 传给 IAudioClient::Initialize，只影响环形缓冲延迟；回调周期始终是 GetDevicePeriod()。本提交没有使用 IAudioClient3。" data-bad="不对。Fixed 不是「保证每次回调恰好这么多帧」，共享模式也不会改用 IAudioClient3 去锁定周期；源码还写明不再按 SupportedBufferSize 做范围校验。">
+<p class="q">在钉死提交的 WASAPI 共享模式里，把 <code>StreamConfig.buffer_size</code> 设成 <code>BufferSize::Fixed(256)</code>，回调每次拿到的帧数一定会变成 256 吗？</p>
+<button type="button" data-ok="1">不会。共享模式下回调周期仍是 GetDevicePeriod()，Fixed 只改环形缓冲延迟</button>
+<button type="button">会。Fixed(256) 保证每次回调正好 256 帧</button>
+<button type="button">不会被接受。超出 SupportedBufferSize 范围时，建流会失败</button>
+<button type="button">会。后端会改用 IAudioClient3，把周期锁成 256 帧</button>
+<p class="fb"></p>
+</div>
+
+<nav class="next"><a href="0007-capstone-audio-cli.html">第 7 课：综合实战——写出完整的 cpal CLI 小程序</a><a href="../index.html">课程首页</a><a href="../reference/host-device-stream.html">Host / Device / Stream</a></nav>
+<footer>2026-12-03（Asia/Tokyo）· 依据 cpal 99ec27f 的 src/lib.rs、src/timestamp.rs、src/traits.rs、src/host/wasapi/device.rs、src/host/wasapi/stream.rs、CHANGELOG.md，以及 v0.18.2 对照。inspect 只查询；probe 会出声约 1.5 秒，但不打开麦克风。已在教学用 Linux 箱上对同一份 src/main.rs 做 cargo check，未运行、未打开音频设备。未在 Windows 上编译、运行或播放。</footer>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>
